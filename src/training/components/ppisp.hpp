@@ -74,6 +74,8 @@ namespace lfs::training {
     struct PPISPRegion {
         int y_offset = 0;
         int full_height = 0;
+        // Optional CUDA destination for the selected camera's display transform.
+        float* viewport_parameters = nullptr;
     };
 
     /// Physically-Plausible Image Signal Processing for per-camera/per-frame appearance modeling

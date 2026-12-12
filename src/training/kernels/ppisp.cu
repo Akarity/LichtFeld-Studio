@@ -32,11 +32,36 @@ namespace lfs::training::kernels {
                                              const ColorPPISPParams* __restrict__ color_params,
                                              const CRFPPISPChannelParams* __restrict__ crf_params,
                                              const float* __restrict__ rgb_in, float* __restrict__ rgb_out,
-                                             int camera_idx, int frame_idx) {
+                                             int camera_idx, int frame_idx, float* viewport_parameters) {
         int idx = blockIdx.x * blockDim.x + threadIdx.x;
         int num_pixels = height * width;
         if (idx >= num_pixels)
             return;
+
+        if (idx == 0 && viewport_parameters) {
+            viewport_parameters[LFS_PPISP_EXPOSURE] = frame_idx == -1 ? 0.0f : ppisp_exposure_factor(exposure_params[frame_idx]);
+            if (frame_idx != -1) {
+                const auto matrix = ppisp_compute_homography(&color_params[frame_idx]);
+                for (int row = 0; row < 3; ++row)
+                    for (int col = 0; col < 3; ++col)
+                        viewport_parameters[LFS_PPISP_HOMOGRAPHY + 3 * row + col] = matrix(row, col);
+            }
+            for (int c = 0; c < 3; ++c) {
+                const auto vignette = camera_idx == -1 ? VignettingChannelParams{} : vignetting_params[3 * camera_idx + c];
+                auto* v = viewport_parameters + LFS_PPISP_VIGNETTE + 5 * c;
+                v[0] = ppisp_finite_or_zero(vignette.cx);
+                v[1] = ppisp_finite_or_zero(vignette.cy);
+                v[2] = ppisp_finite_or_zero(vignette.alpha0);
+                v[3] = ppisp_finite_or_zero(vignette.alpha1);
+                v[4] = ppisp_finite_or_zero(vignette.alpha2);
+                const auto response = camera_idx == -1 ? CRFPPISPChannelParams{} : crf_params[3 * camera_idx + c];
+                auto* r = viewport_parameters + LFS_PPISP_CRF + 4 * c;
+                r[0] = camera_idx == -1 ? 1.0f : ppisp_bounded_positive_forward(response.toe, 0.3f);
+                r[1] = camera_idx == -1 ? 1.0f : ppisp_bounded_positive_forward(response.shoulder, 0.3f);
+                r[2] = camera_idx == -1 ? 1.0f : ppisp_bounded_positive_forward(response.gamma, 0.1f);
+                r[3] = ppisp_clamped_forward(response.center);
+            }
+        }
 
         int y = idx / width;
         int x = idx % width;
@@ -626,7 +651,7 @@ namespace lfs::training::kernels {
                                          const float* color_params, const float* crf_params, const float* rgb_in,
                                          float* rgb_out, int band_height, int width, int y_offset, int full_height,
                                          int num_cameras, int num_frames, int camera_idx, int frame_idx,
-                                         cudaStream_t stream) {
+                                         cudaStream_t stream, float* viewport_parameters) {
         assert(band_height > 0 && width > 0);
         assert(y_offset >= 0 && y_offset + band_height <= full_height);
         stream = resolve_stream(stream);
@@ -638,7 +663,8 @@ namespace lfs::training::kernels {
             band_height, width, y_offset, full_height, num_cameras, num_frames, exposure_params,
             reinterpret_cast<const VignettingChannelParams*>(vignetting_params),
             reinterpret_cast<const ColorPPISPParams*>(color_params),
-            reinterpret_cast<const CRFPPISPChannelParams*>(crf_params), rgb_in, rgb_out, camera_idx, frame_idx);
+            reinterpret_cast<const CRFPPISPChannelParams*>(crf_params), rgb_in, rgb_out, camera_idx, frame_idx,
+            viewport_parameters);
 
         LFS_CUDA_CHECK_MSG(cudaGetLastError(), "PPISP forward kernel launch failed");
     }

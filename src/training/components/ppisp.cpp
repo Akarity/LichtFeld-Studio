@@ -486,7 +486,7 @@ namespace lfs::training {
         kernels::launch_ppisp_forward_chw_region(exposure, vignetting_params_.ptr<float>(), color,
                                                  crf_params_.ptr<float>(), rgb.ptr<float>(), output.ptr<float>(), h, w,
                                                  region.y_offset, full_h, num_cameras_, num_frames, camera_idx,
-                                                 frame_idx, nullptr);
+                                                 frame_idx, nullptr, region.viewport_parameters);
 
         return output;
     }
@@ -617,7 +617,7 @@ namespace lfs::training {
         kernels::launch_ppisp_forward_chw_region(override_exposure_.ptr<float>(), vignetting_modified.ptr<float>(),
                                                  override_color_.ptr<float>(), crf_modified.ptr<float>(),
                                                  rgb.ptr<float>(), output.ptr<float>(), h, w, region.y_offset, full_h,
-                                                 num_cameras_, 1, camera_idx, 0, nullptr);
+                                                 num_cameras_, 1, camera_idx, 0, nullptr, region.viewport_parameters);
         return output;
     }
 
@@ -647,7 +647,7 @@ namespace lfs::training {
         kernels::launch_ppisp_forward_chw_region(exposure_temp.ptr<float>(), vignetting_params_.ptr<float>(),
                                                  color_temp.ptr<float>(), crf_params_.ptr<float>(), rgb.ptr<float>(),
                                                  output.ptr<float>(), h, w, region.y_offset, full_h, num_cameras_, 1,
-                                                 camera_idx, 0, nullptr);
+                                                 camera_idx, 0, nullptr, region.viewport_parameters);
 
         return output;
     }
@@ -739,7 +739,7 @@ namespace lfs::training {
         kernels::launch_ppisp_forward_chw_region(exposure_temp.ptr<float>(), vignetting_modified.ptr<float>(),
                                                  color_temp.ptr<float>(), crf_modified.ptr<float>(), rgb.ptr<float>(),
                                                  output.ptr<float>(), h, w, region.y_offset, full_h, num_cameras_, 1,
-                                                 camera_idx, 0, nullptr);
+                                                 camera_idx, 0, nullptr, region.viewport_parameters);
 
         return output;
     }
@@ -830,7 +830,8 @@ namespace lfs::training {
         kernels::launch_ppisp_forward_chw_region(exposure_modified.ptr<float>(), vignetting_modified.ptr<float>(),
                                                  color_modified.ptr<float>(), crf_modified.ptr<float>(),
                                                  rgb.ptr<float>(), output.ptr<float>(), h, w, region.y_offset, full_h,
-                                                 num_cameras_, num_frames_, camera_idx, frame_idx, nullptr);
+                                                 num_cameras_, num_frames_, camera_idx, frame_idx, nullptr,
+                                                 region.viewport_parameters);
 
         return output;
     }

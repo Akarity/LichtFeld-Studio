@@ -275,10 +275,15 @@ __device__ __forceinline__ float3x3 ppisp_compute_homography(const ColorPPISPPar
 }
 
 // ISP component functions
-__device__ __forceinline__ void ppisp_apply_exposure(const float3& rgb_in, float exposure_param, float3& rgb_out) {
-    const float exposure_factor = exp2f(ppisp_exposure_value(exposure_param));
-    rgb_out = rgb_in * exposure_factor;
+__device__ __forceinline__ float ppisp_exposure_factor(float exposure_param) {
+    return exp2f(ppisp_exposure_value(exposure_param));
 }
+
+__device__ __forceinline__ void ppisp_apply_exposure(const float3& rgb_in, float exposure_param, float3& rgb_out) {
+    rgb_out = rgb_in * ppisp_exposure_factor(exposure_param);
+}
+
+#include "lfs/kernels/ppisp_response.inc"
 
 __device__ __forceinline__ void ppisp_apply_vignetting(const float3& rgb_in,
                                                        const VignettingChannelParams* vignetting_params,
@@ -294,19 +299,10 @@ __device__ __forceinline__ void ppisp_apply_vignetting(const float3& rgb_in,
     for (int i = 0; i < 3; i++) {
         const VignettingChannelParams& params = vignetting_params[i];
 
-        float dx = uv.x - ppisp_finite_or_zero(params.cx);
-        float dy = uv.y - ppisp_finite_or_zero(params.cy);
-        float r2 = __fmaf_rn(dx, dx, dy * dy);
-        float r4 = r2 * r2;
-        float r6 = r4 * r2;
-
-        float falloff = __fmaf_rn(
-            ppisp_finite_or_zero(params.alpha2), r6,
-            __fmaf_rn(ppisp_finite_or_zero(params.alpha1), r4,
-                      __fmaf_rn(ppisp_finite_or_zero(params.alpha0), r2, 1.0f)));
-        falloff = fmaxf(0.0f, fminf(1.0f, falloff));
-
-        rgb_arr[i] *= falloff;
+        rgb_arr[i] *= ppisp_vignette(uv.x, uv.y,
+                                     ppisp_finite_or_zero(params.cx), ppisp_finite_or_zero(params.cy),
+                                     ppisp_finite_or_zero(params.alpha0), ppisp_finite_or_zero(params.alpha1),
+                                     ppisp_finite_or_zero(params.alpha2));
     }
 
     rgb_out = make_float3(rgb_arr[0], rgb_arr[1], rgb_arr[2]);
@@ -348,19 +344,7 @@ __device__ __forceinline__ void ppisp_apply_crf(const float3& rgb_in, const CRFP
         float gamma = ppisp_bounded_positive_forward(params.gamma, 0.1f);
         float center = ppisp_clamped_forward(params.center);
 
-        float lerp_val = __fmaf_rn(shoulder - toe, center, toe);
-        float a = __fdividef(shoulder * center, lerp_val);
-        float b = 1.0f - a;
-
-        float y;
-
-        if (x <= center) {
-            y = a * __powf(__fdividef(x, center), toe);
-        } else {
-            y = 1.0f - b * __powf(__fdividef(1.0f - x, 1.0f - center), shoulder);
-        }
-
-        out_arr[i] = __powf(fmaxf(0.0f, y), gamma);
+        out_arr[i] = ppisp_response(x, toe, shoulder, gamma, center);
     }
 
     rgb_out = make_float3(out_arr[0], out_arr[1], out_arr[2]);
