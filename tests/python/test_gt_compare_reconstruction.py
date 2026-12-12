@@ -146,20 +146,32 @@ def test_camera_navigation_and_reference_restoration(comparison):
 
 def test_lens_effects_are_unavailable_in_gt_comparison(comparison):
     from PIL import ImageChops
+    from test_api_camera_project_runtime import _editor
 
     endpoint = comparison
     _settings(endpoint, render_scale=1.0, scene_upscaler="native", scene_upscaler_preset="native")
     baseline = _image(endpoint)
+    _editor(endpoint, """import lichtfeld as lf
+lens = lf.get_render_settings()
+saved_lens = (lens.focus_distance, lens.aperture_radius, lens.depth_of_field,
+              lens.chromatic_aberration_enabled, lens.chromatic_shift)
+""")
     try:
-        _python(endpoint, "lf.get_render_settings().focus_distance = 1.0\n"
-                          "lf.get_render_settings().aperture_radius = 1.0\n"
-                          "lf.get_render_settings().depth_of_field = True\n"
-                          "lf.get_render_settings().chromatic_aberration_enabled = True")
-        requested = _image(endpoint)
-        _python(endpoint, "assert lf.ui.is_gt_comparison_active()\n"
-                          "assert lf.get_render_settings().depth_of_field\n"
-                          "assert not lf.viewport_depth_of_field_available()")
-        assert ImageChops.difference(baseline, requested).getbbox() is None
+        for dof in (False, True):
+            _editor(endpoint, f"""lens.focus_distance = 1.0
+lens.aperture_radius = 1.0
+lens.depth_of_field = {dof}
+lens.chromatic_aberration_enabled = True
+lens.chromatic_shift = 0.8
+""")
+            requested = _image(endpoint)
+            _editor(endpoint, f"""assert lf.ui.is_gt_comparison_active()
+assert lf.get_render_settings().depth_of_field == {dof}
+assert lf.get_render_settings().chromatic_aberration_enabled
+assert not lf.viewport_depth_of_field_available()
+""")
+            assert ImageChops.difference(baseline, requested).getbbox() is None
     finally:
-        _python(endpoint, "lf.get_render_settings().depth_of_field = False\n"
-                          "lf.get_render_settings().chromatic_aberration_enabled = False")
+        _editor(endpoint, """(lens.focus_distance, lens.aperture_radius, lens.depth_of_field,
+ lens.chromatic_aberration_enabled, lens.chromatic_shift) = saved_lens
+""")

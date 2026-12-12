@@ -24,8 +24,15 @@ void main() {
         vec2 radial = p - center;
         float r2 = dot(radial, radial) / dot(center, center);
         vec2 offset = radial * pc.chromatic_shift * mix(1.0, r2, pc.chromatic_edge_bias);
-        color.r = textureLod(sceneTexture, (p + offset) / size, 0.0).r;
-        color.b = textureLod(sceneTexture, (p - offset) / size, 0.0).b;
+        // Taper only the outward sample before it reaches the last texel.
+        // Three shift widths keep the mapping monotone without stretching a
+        // single border texel across a strip. Tangential detail is preserved.
+        vec2 room = center - 0.5 - abs(radial);
+        vec2 outward = offset * smoothstep(vec2(0.0), max(3.0 * abs(offset), vec2(1e-5)), room);
+        vec2 red = pc.chromatic_shift > 0.0 ? outward : offset;
+        vec2 blue = pc.chromatic_shift > 0.0 ? offset : outward;
+        color.r = textureLod(sceneTexture, (p + red) / size, 0.0).r;
+        color.b = textureLod(sceneTexture, (p - blue) / size, 0.0).b;
     }
     FragColor = vec4(color, 1.0);
 }

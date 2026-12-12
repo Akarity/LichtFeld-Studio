@@ -78,6 +78,10 @@ lf.export_viewport_image({str(path)!r}, width=641, height=421,
         reverse = render("reverse", reverse=True)
         cubic = render("cubic", bias=100)
         assert np.max(abs(reverse - linear[:, :, ::-1])) <= 1
+        # At maximum shift the outer red sample would otherwise clamp the
+        # last three columns to the same texel. The stripe crosses this edge.
+        assert np.ptp(linear[210, -3:, 0]) > 5
+        assert np.ptp(reverse[210, -3:, 2]) > 5
 
         def separation(image):
             return abs(image[160:260, 440:560, 0] - image[160:260, 440:560, 2]).mean()
