@@ -369,14 +369,28 @@ class ViewportExportControlsController:
         self._is_exporting = True
         self._set_status(_ui_label("ui.viewport_export_exporting", "Exporting..."), transient=False)
         self._dirty_all()
+        image_format = self._format
+        transparent = self._transparent and image_format == "png"
+        def worker():
+            try:
+                result = lf.export_viewport_image(path, image_format, width, height, transparent)
+            except Exception as exc:
+                message = str(exc)
+                lf.ui.schedule_on_ui_thread(lambda: self._finish_export(error=message))
+            else:
+                lf.ui.schedule_on_ui_thread(lambda: self._finish_export(result))
+
         try:
-            result = lf.export_viewport_image(
-                path,
-                self._format,
-                width,
-                height,
-                self._transparent and self._format == "png",
-            )
+            threading.Thread(target=worker, daemon=True, name="ViewportImageExport").start()
+        except RuntimeError as exc:
+            self._finish_export(error=str(exc))
+
+    def _finish_export(self, result=None, error=None):
+        try:
+            if error is not None:
+                self._set_status(_ui_label("ui.viewport_export_failed", "Export failed."))
+                self._report_error(error.strip() or "Viewport export failed.")
+                return
             result_width = int(result.get("width", 0) or 0)
             result_height = int(result.get("height", 0) or 0)
             if result_width > 0 and result_height > 0:
@@ -388,9 +402,6 @@ class ViewportExportControlsController:
                 ))
             else:
                 self._set_status(_ui_label("ui.viewport_export_saved", "Saved"))
-        except Exception as exc:
-            self._set_status(_ui_label("ui.viewport_export_failed", "Export failed."))
-            self._report_error(str(exc).strip() or "Viewport export failed.")
         finally:
             self._is_exporting = False
             self._dirty_all()

@@ -240,11 +240,6 @@ namespace lfs::vis {
         }
     }
 
-    bool RenderingManager::apertureAvailable() const {
-        return aperture_available_ && aperture_materials_supported_ && aperture_resources_supported_ &&
-               (!aperture_requires_ppisp_ || viewportInterop().supportsAperturePpisp());
-    }
-
     void RenderingManager::setApertureMaterialsSupported(const bool supported) {
         if (supported == aperture_materials_supported_)
             return;

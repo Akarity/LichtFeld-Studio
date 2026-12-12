@@ -35,8 +35,167 @@ def _write_splats(path, vertices):
             output.write(struct.pack("<17f", *vertex))
 
 
+def test_capture_sorts_visible_splats_by_depth_before_model_id(tmp_path):
+    from PIL import Image, ImageChops, ImageStat
+    from test_api_camera_project_runtime import _editor, _ui_editor
+
+    # Store the distant blue splat first. A stable sort by model id alone
+    # would put it in front of the red splat at the center of the image.
+    model = tmp_path / "reversed-depth.ply"
+    _write_splats(model, [
+        (0, 0, z, 0, 0, 0, red, -1.5, blue, 4, -2, -2, -2, 1, 0, 0, 0)
+        for z, red, blue in [(6, -1.5, 1.5), (2, 1.5, -1.5)]
+    ])
+    with isolated_app(tmp_path) as endpoint:
+        _tool(endpoint, "scene_load_ply", {"path": str(model)})
+        job = _tool(endpoint, "runtime_job_wait", {"job_id": "import.dataset", "timeout_ms": 60000})
+        assert job["success"], job
+        _editor(endpoint, "import lichtfeld as lf\nlf.set_camera((0,0,0), (0,0,-1))\n"
+                "s=lf.get_render_settings(); s.raster_backend='3dgs'; s.show_grid=False; s.focus_distance=2")
+        for enabled in (False, True, False):
+            _editor(endpoint, f"s.depth_of_field={enabled}")
+            image = _image(endpoint)
+            red, _, blue = image.getpixel((image.width // 2, image.height // 2))
+            assert red > blue + 120
+
+        # The first export after a zoom must combine depth and color from
+        # that projection, even before a new frame reaches the window.
+        _editor(endpoint, "s.depth_of_field=True; s.focal_length_mm=35")
+        frames = []
+        for i, focal in enumerate((35, 70, 70, 35)):
+            path = tmp_path / f"zoom-{i}.png"
+            _editor(endpoint, f"s.focal_length_mm={focal}\n"
+                    f"lf.export_viewport_image({str(path)!r}, width=512, height=384, include_provenance=False)")
+            with Image.open(path) as output:
+                frames.append(output.convert("RGB"))
+
+        def difference(i, j):
+            return ImageStat.Stat(ImageChops.difference(frames[i], frames[j])).mean[0]
+
+        assert difference(0, 1) > 5
+        assert difference(1, 2) < 0.1
+        assert difference(0, 3) < 0.1
+
+        # No intervening viewer frame between the mode change and the export.
+        # Entering normals must bypass the lens, leaving it must restore DoF.
+        for normals in (True, False):
+            path = tmp_path / f"normals-{normals}.png"
+            _ui_editor(endpoint, f"""s.normal_view = {normals}
+lf.export_viewport_image({str(path)!r}, width=512, height=384, include_provenance=False)
+""")
+            with Image.open(path) as output:
+                frames.append(output.convert("RGB"))
+            _image(endpoint)
+        assert difference(0, 4) > 1
+        assert difference(0, 5) < 0.1
+
+
+def test_autofocus_preserves_visible_mesh_depth_across_export_sizes(tmp_path):
+    from PIL import Image, ImageChops, ImageStat
+    from test_api_camera_project_runtime import _editor
+    from test_mesh_split_depth_runtime import MESH
+
+    model = tmp_path / "translucent.ply"
+    _splat_fixture(model)
+    with isolated_app(tmp_path) as endpoint:
+        _tool(endpoint, "scene_load_ply", {"path": str(model)})
+        job = _tool(endpoint, "runtime_job_wait", {"job_id": "import.dataset", "timeout_ms": 60000})
+        assert job["success"], job
+        _editor(endpoint, MESH)
+        _editor(endpoint, """import lichtfeld as lf
+lf.set_node_visualizer_world_transform('QA_occlusion_mesh',
+    lf.compose_transform([-.09,0.,2.], [0.,0.,0.], [.08,.08,.08]), record_history=False)
+lf.set_camera((0,0,4), (0,0,0))
+s=lf.get_render_settings()
+s.show_grid=False
+s.depth_of_field=True
+s.aperture_fstop=1.4
+s.focal_length_mm=70
+s.autofocus=False
+s.focus_distance=2
+for prop in ("aperture_fstop", "aperture_radius"):
+    for invalid in (0., -1., float("nan"), float("inf")):
+        try:
+            s.set(prop, invalid)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError(f"Invalid {prop} accepted")
+        assert abs(s.aperture_fstop - 1.4) < 1e-5
+        assert abs(lf.get_render_settings().aperture_fstop - 1.4) < 1e-5
+for stop in (.0175, 128., 1.4):
+    s.aperture_fstop = stop
+    assert abs(s.aperture_fstop - stop) < 1e-5""")
+
+        def capture(name, size, factor=1):
+            path = tmp_path / f"{name}.png"
+            _editor(endpoint, f"lf.export_viewport_image({str(path)!r}, width={size[0]}, "
+                    f"height={size[1]}, include_provenance=False, dof_supersampling={factor})")
+            with Image.open(path) as output:
+                return output.convert("RGB")
+
+        def difference(a, b):
+            return max(ImageStat.Stat(ImageChops.difference(a, b)).mean)
+
+        # The mesh is two units from the camera, with splats at four.
+        sizes = [(600, 720), (512, 384)]
+        focused = [capture(f"focused-{i}", size) for i, size in enumerate(sizes)]
+        # Inspect the composited scene without import progress or UI overlays.
+        for image in focused:
+            r, g, b = image.getpixel((image.width // 2, image.height // 2))
+            assert g > 2 * max(r, b)
+        _editor(endpoint, "s.focus_distance=1")
+        assert difference(capture("manual", sizes[0]), focused[0]) > 1
+        # Compare odd output sizes against a separate full-quality render.
+        # The supersampled export must not alter the live lens or quality.
+        small = (157, 139)
+        _editor(endpoint, "s.dof_quality=1")
+        baseline = capture("native", small)
+        for factor in (2, 3, 4):
+            actual = capture(f"ss-{factor}", small, factor)
+            assert actual.size == small
+            _editor(endpoint, "s=lf.get_render_settings(); assert s.dof_quality==1 and s.focus_distance==1; "
+                    "s.dof_quality=4")
+            large = capture(f"full-{factor}", tuple(n * factor for n in small))
+            expected = large.resize(small, Image.Resampling.BOX)
+            assert max(high for _, high in ImageChops.difference(actual, expected).getextrema()) <= 1
+            assert difference(actual, baseline) > .05
+            _editor(endpoint, "s.dof_quality=1")
+        assert capture("short", (31, 4), 2).size == (31, 4)
+        assert difference(baseline, capture("native-restored", small)) < .1
+
+        invalid = tmp_path / "rejected.png"
+        _editor(endpoint, f"""
+for factor, transparent in [(0,False), (5,False), (2,True)]:
+    try:
+        lf.export_viewport_image({str(invalid)!r}, width=157, height=139,
+                                 dof_supersampling=factor, transparent=transparent)
+    except (ValueError, RuntimeError):
+        pass
+    else:
+        raise AssertionError("Invalid supersampling accepted")
+s=lf.get_render_settings()
+s.depth_of_field=False
+try:
+    lf.export_viewport_image({str(invalid)!r}, width=157, height=139, dof_supersampling=2)
+except ValueError:
+    pass
+else:
+    raise AssertionError("Supersampling without DoF accepted")
+assert not lf.get_render_settings().depth_of_field and s.dof_quality == 1
+s.depth_of_field=True
+""")
+        assert not invalid.exists()
+        _editor(endpoint, "s.dof_quality=2; s.autofocus=True; s.autofocus_settle_time=.5")
+        time.sleep(1)
+        for i in (0, 1, 0):
+            assert difference(capture(f"auto-{i}", sizes[i]), focused[i]) < .2
+
+
 @pytest.fixture(scope="module")
 def capture_endpoint(tmp_path_factory):
+    from test_api_camera_project_runtime import _editor
+
     directory = tmp_path_factory.mktemp("environment-capture")
     model = directory / "translucent.ply"
     _splat_fixture(model)
@@ -44,6 +203,7 @@ def capture_endpoint(tmp_path_factory):
         _tool(endpoint, "scene_load_ply", {"path": str(model)})
         job = _tool(endpoint, "runtime_job_wait", {"job_id": "import.dataset", "timeout_ms": 60000})
         assert job["success"], job
+        _editor(endpoint, "import lichtfeld as lf; lf.set_camera((0, 0, 4), (0, 0, 0))")
         yield endpoint
 
 
@@ -198,11 +358,14 @@ def _write_lens_ppisp(path):
     path.write_bytes(payload)
 
 
-def _write_lens_transparent_mesh(path):
+def _write_lens_transparent_mesh(path, *, depth=1.0, right_depth=None,
+                                 left=0.095, color=(0.05, 0.95, 0.05, 0.8)):
     import base64
     import json
 
-    vertices = [(0.095, -1.0, -1.0), (1.0, -1.0, -1.0), (1.0, 1.0, -1.0), (0.095, 1.0, -1.0)]
+    right_depth = depth if right_depth is None else right_depth
+    vertices = [(left, -1.0, -depth), (1.0, -1.0, -right_depth),
+                (1.0, 1.0, -right_depth), (left, 1.0, -depth)]
     buffer = struct.pack("<12f6H", *(v for position in vertices for v in position), 0, 1, 2, 0, 2, 3)
     path.write_text(json.dumps({
         "asset": {"version": "2.0"},
@@ -210,21 +373,114 @@ def _write_lens_transparent_mesh(path):
         "nodes": [{"mesh": 0, "name": "Lens glass"}],
         "meshes": [{"primitives": [{"attributes": {"POSITION": 0}, "indices": 1, "material": 0}]}],
         "materials": [{"alphaMode": "BLEND", "doubleSided": True, "pbrMetallicRoughness": {
-            "baseColorFactor": [0.05, 0.95, 0.05, 0.8], "metallicFactor": 0.0}}],
+            "baseColorFactor": list(color), "metallicFactor": 0.0}}],
         "buffers": [{"uri": "data:application/octet-stream;base64," +
                      base64.b64encode(buffer).decode("ascii"), "byteLength": len(buffer)}],
         "bufferViews": [{"buffer": 0, "byteOffset": 0, "byteLength": 48},
                         {"buffer": 0, "byteOffset": 48, "byteLength": 12}],
         "accessors": [{"bufferView": 0, "componentType": 5126, "count": 4, "type": "VEC3",
-                       "min": [0.095, -1.0, -1.0], "max": [1.0, 1.0, -1.0]},
+                       "min": [left, -1.0, -max(depth, right_depth)],
+                       "max": [1.0, 1.0, -min(depth, right_depth)]},
                       {"bufferView": 1, "componentType": 5123, "count": 6, "type": "SCALAR"}],
     }), encoding="utf-8")
+
+
+def test_supersampling_keeps_screen_space_splat_coverage(tmp_path):
+    from PIL import Image, ImageStat
+    from test_api_camera_project_runtime import _editor
+
+    # Small splats expose projected dilation shrinking in higher-resolution
+    # renders. An opaque plane would hide the resulting loss of coverage.
+    model = tmp_path / "fine-grid.ply"
+    scale = math.log(.0018)
+    _write_splats(model, [(x * .009, y * .009, 2, 0, 0, 0, 1, 1, 1, 3,
+                            scale, scale, scale, 1, 0, 0, 0)
+                           for x in range(-48, 49) for y in range(-40, 41)])
+    with isolated_app(tmp_path) as endpoint:
+        _tool(endpoint, "scene_load_ply", {"path": str(model)})
+        job = _tool(endpoint, "runtime_job_wait", {"job_id": "import.dataset", "timeout_ms": 60000})
+        assert job["success"], job
+        _editor(endpoint, "import lichtfeld as lf; lf.set_camera((0,0,0),(0,0,-1)); "
+                "s=lf.get_render_settings(); s.raster_backend='3dgs'; s.show_grid=False; "
+                "s.focal_length_mm=70; s.aperture_fstop=1; s.focus_distance=1; "
+                "s.autofocus=False; s.depth_of_field=True; s.dof_quality=4")
+        values = []
+        for factor in (1, 3, 1):
+            path = tmp_path / f"grid-{len(values)}.png"
+            _editor(endpoint, f"lf.export_viewport_image({str(path)!r}, width=480, height=320, "
+                    f"dof_supersampling={factor}, include_provenance=False)")
+            with Image.open(path) as image:
+                values.append(ImageStat.Stat(image.crop((140, 80, 340, 240))).mean[0])
+        assert 5 < values[0] < 180
+        assert abs(values[0] - values[1]) < 2, values
+        assert abs(values[0] - values[2]) < .1, values
+
+        # Issue both native captures on the viewer thread before another
+        # on-screen frame can replace the full-size offscreen image.
+        pair = [str(tmp_path / f"native-{i}.png") for i in range(2)]
+        _editor(endpoint, "s.render_scale=.5")
+        _editor(endpoint, f"""import threading
+finished = threading.Event()
+def export_pair():
+    try:
+        for path in {pair!r}:
+            lf.export_viewport_image(path, include_provenance=False)
+    finally:
+        finished.set()
+lf.ui.schedule_on_ui_thread(export_pair)
+assert finished.wait(30)""")
+        with Image.open(pair[0]) as first, Image.open(pair[1]) as second:
+            assert first.size == second.size
+            assert first.tobytes() == second.tobytes()
+
+
+def test_focus_pull_preserves_uniform_layered_surface(tmp_path):
+    from PIL import Image, ImageStat
+    from test_api_camera_project_runtime import _editor
+
+    # A sloping surface backed by a sparse layer of the same grey. A dark
+    # stripe that follows the focal plane can vanish in a whole-frame average.
+    model = tmp_path / "layered-slope.ply"
+    vertices = []
+    dc = (.64 - .5) / .2820947918
+    for j in range(-65, 66):
+        for i in range(-100, 101):
+            depth = 1 / (.37 + .003 * j + .006 * math.cos(1.7 * i + 2.3 * j))
+            scale = math.log(.0028 * depth)
+            for z, odds in ((depth, 20), (depth * 1.22, .12)):
+                vertices.append((i * .003 * z, j * .003 * z, z, 0, 0, 0, dc, dc, dc,
+                                 math.log(odds), scale, scale, scale - 3, 1, 0, 0, 0))
+    _write_splats(model, vertices)
+
+    with isolated_app(tmp_path) as endpoint:
+        _tool(endpoint, "scene_load_ply", {"path": str(model)})
+        job = _tool(endpoint, "runtime_job_wait", {"job_id": "import.dataset", "timeout_ms": 60000})
+        assert job["success"], job
+        _editor(endpoint, "import lichtfeld as lf; lf.set_camera((0,0,0),(0,0,-1)); "
+                "s=lf.get_render_settings(); s.show_grid=False; s.autofocus=False; "
+                "s.focal_length_mm=70; s.aperture_fstop=1; s.lens_scene_units_per_meter=1")
+
+        def bands(backend, quality, focus):
+            path = tmp_path / f"{backend}-{quality}-{focus}.png"
+            _editor(endpoint, f"s.raster_backend={backend!r}; s.dof_quality={quality}; "
+                    f"s.depth_of_field={bool(focus)}; s.focus_distance={focus or 2}; "
+                    f"lf.export_viewport_image({str(path)!r}, width=800, height=600, include_provenance=False)")
+            with Image.open(path) as image:
+                return [ImageStat.Stat(image.crop((80, y, 720, y + 20))).mean[:3]
+                        for y in range(20, 580, 20)]
+
+        for backend in ("3dgs", "3dgut"):
+            reference = bands(backend, 2, 0)
+            assert all(150 < channel < 175 for row in reference for channel in row)
+            for quality, focus in ((1, 2.4), (2, 2.7), (3, 3.2), (4, 2.4)):
+                actual = bands(backend, quality, focus)
+                assert max(abs(a - b) for r, s in zip(reference, actual) for a, b in zip(r, s)) < 1.0
 
 
 @pytest.mark.parametrize("mesh", ["none", "opaque", "blend"])
 def test_translucent_foreground_preserves_focused_background(tmp_path, mesh):
     with_mesh = mesh != "none"
-    from PIL import ImageChops, ImageStat
+    from PIL import Image, ImageChops, ImageStat
     from test_api_camera_project_runtime import _editor
     from viewer_mesh_test_support import viewport_image
 
@@ -247,16 +503,17 @@ def test_translucent_foreground_preserves_focused_background(tmp_path, mesh):
         time.sleep(2)  # Let the import-complete overlay finish before measuring pixels.
         _editor(endpoint, "import lichtfeld as lf\nlf.set_camera((0,0,0), (0,0,-1))\n"
                 "s=lf.get_render_settings(); s.show_grid=False; s.autofocus=False; "
+                "assert abs(s.aperture_fstop - 4.0) < 1e-5 and s.dof_quality == 2\n"
                 "s.lens_scene_units_per_meter=1; s.focal_length_mm=70; s.aperture_fstop=1.4")
 
         def patch(image):
-            return image.crop((int(image.width * .35), int(image.height * .44),
-                               int(image.width * .65), int(image.height * .56))).convert("L")
+            return image.crop((int(image.width * .35), int(image.height * .22),
+                               int(image.width * .65), int(image.height * .34))).convert("L")
 
         def mesh_edge_width(image):
             # The green mesh covers the right edge of a neutral striped field.
-            row = image.crop((image.width // 2, image.height // 2,
-                              int(image.width * .95), image.height // 2 + 1))
+            y = int(image.height * .32)
+            row = image.crop((image.width // 2, y, int(image.width * .95), y + 1))
             signal = [g - r for r, g, _ in row.getdata()]
             amplitude = max(signal)
             assert amplitude > 50
@@ -274,9 +531,10 @@ def test_translucent_foreground_preserves_focused_background(tmp_path, mesh):
             glass = tmp_path / "lens-glass.gltf"
             _write_lens_transparent_mesh(glass)
             _editor(endpoint, f"lf.load_file({str(glass)!r})")
-            job = _tool(endpoint, "runtime_job_wait", {"job_id": "import.dataset", "timeout_ms": 60000})
-            assert job["success"], job
-            time.sleep(2)
+            job = _tool(endpoint, "runtime_job_wait", {
+                "job_id": "import.dataset", "until": "inactive", "timeout_ms": 60000,
+            })
+            assert not job.get("timed_out") and job.get("status") != "failed", job
             _editor(endpoint, """node=next(n for n in lf.get_scene().get_nodes() if n.name != 'alpha-gradient')
 lf.set_node_visualizer_world_transform(node.name, [1.,0.,0.,0.,0.,1.,0.,0.,0.,0.,1.,0.,0.,0.,0.,1.], record_history=False)""")
 
@@ -291,16 +549,98 @@ lf.set_node_visualizer_world_transform(node.name, [1.,0.,0.,0.,0.,1.,0.,0.,0.,0.
             contrast = ImageStat.Stat(pinhole).stddev[0]
             assert contrast > 12
             assert ImageStat.Stat(ImageChops.difference(pinhole, focused)).mean[0] < contrast * 0.1
+            if mesh == "opaque":
+                # Use a fixed render extent with no UI overlays. A sharp rim can
+                # survive even when the average edge width indicates good blur.
+                for quality in (1, 2, 3, 4):
+                    path = tmp_path / f"{backend}-mesh-defocused-{quality}.png"
+                    # The retained settings handle predates the DoF toggle.
+                    # Changing quality must preserve the current lens.
+                    _editor(endpoint, f"s.dof_quality={quality}; current=lf.get_render_settings()\n"
+                            f"assert current.dof_quality == {quality} and current.depth_of_field\n"
+                            "assert current.focus_distance == 6 and abs(current.aperture_fstop - 1.4) < 1e-5\n"
+                            f"lf.export_viewport_image({str(path)!r}, "
+                            "width=600, height=800, include_provenance=False)")
+                    with Image.open(path) as output:
+                        frame = output.convert("RGB")
+                    strip = frame.crop((300, 248, 590, 265))
+                    rows = list(strip.getdata())
+                    edge = [sum(rows[i][1] - rows[i][0] for i in range(x, len(rows), strip.width))
+                            / strip.height for x in range(strip.width)]
+                    assert max(edge) > 50
+                    assert max(abs(a - b) for a, b in zip(edge, edge[1:])) < max(edge) * 0.07
+                    # Behind a fully covered part of the opaque pane the stripes
+                    # must have no contrast, even though they stay sharp outside.
+                    covered = frame.crop((575, 248, 590, 281))
+                    assert ImageStat.Stat(covered).stddev[0] < 2
+                    # Luminance can jump at the pinhole boundary while G-R is
+                    # continuous. Check the stripes across the full transition.
+                    columns = [ImageStat.Stat(frame.crop((x, 180, x + 1, 620))).stddev[0]
+                               for x in range(420, 570)]
+                    assert max(columns) > 20
+                    assert max(abs(a - b) for a, b in zip(columns, columns[1:])) < 3
+                # At this odd height the wide bands include 18- and 38-pixel
+                # cells. A partial sampling step must not leak the stripes
+                # through the solid green panel or change its brightness.
+                panel_green = [ImageStat.Stat(covered).mean[1]]
+                for quality in (1, 4):
+                    path = tmp_path / f"{backend}-mesh-wide-{quality}.png"
+                    _editor(endpoint, f"s.dof_quality={quality}; lf.export_viewport_image({str(path)!r}, "
+                            "width=955, height=1273, include_provenance=False)")
+                    with Image.open(path) as output:
+                        panel = ImageStat.Stat(output.convert("RGB").crop((915, 395, 939, 447)))
+                    assert panel.stddev[0] < 2
+                    panel_green.append(panel.mean[1])
+                assert max(panel_green) - min(panel_green) < 2, panel_green
+                _editor(endpoint, "s.dof_quality=2")
             _editor(endpoint, "lf.get_render_settings().focus_distance=1.75")
             blurred_image = viewport_image(endpoint, tmp_path, backend + "-defocused", require_green=with_mesh)
             blurred = patch(blurred_image)
             assert ImageStat.Stat(blurred).stddev[0] < contrast * 0.8
+            if mesh == "blend":
+                # A blurred transparent pane must attenuate the stripes
+                # continuously, even where the pinhole silhouette crosses them.
+                for image in (focused_image, blurred_image):
+                    y0, y1 = int(.66 * image.height), int(.94 * image.height)
+                    mid = image.width // 2
+                    samples = [image.getpixel((x, y0)) for x in range(mid, image.width)]
+                    peak = max(g - r for r, g, _ in samples)
+                    assert peak > 50
+                    edge = mid + next(i for i, (r, g, _) in enumerate(samples) if g - r > .5 * peak)
+                    signal = [ImageStat.Stat(image.crop((x, y0, x + 1, y1))).stddev[0]
+                              for x in range(edge - 10, edge + 11)]
+                    assert signal[0] > signal[-1] + 5
+                    assert max(b - a for a, b in zip(signal, signal[1:])) < .75
+                    assert max(abs(a - 2 * b + c) for a, b, c in zip(signal, signal[1:], signal[2:])) < 1
             if with_mesh:
                 _editor(endpoint, "lf.get_render_settings().focus_distance=1")
                 mesh_focus = viewport_image(endpoint, tmp_path, backend + "-mesh-focus")
                 sharp = mesh_edge_width(pinhole_image)
                 assert mesh_edge_width(mesh_focus) <= sharp + 4
                 assert mesh_edge_width(focused_image) > sharp + 5
+
+        if mesh == "blend":
+            # Move the rear edge through the interior of the near pane. Its red
+            # signal must sharpen at its own depth, independently of the green pane.
+            rear = tmp_path / "lens-rear.gltf"
+            _write_lens_transparent_mesh(rear, depth=2.5, left=0.28, color=(0.95, 0.05, 0.05, 0.8))
+            _editor(endpoint, f"lf.load_file({str(rear)!r})")
+            job = _tool(endpoint, "runtime_job_wait", {"job_id": "import.dataset", "timeout_ms": 60000})
+            assert job["success"], job
+            _editor(endpoint, """lf.set_node_visualizer_world_transform('lens-rear',
+                [1.,0.,0.,0.,0.,1.,0.,0.,0.,0.,1.,0.,0.,0.,0.,1.], record_history=False)
+lf.get_render_settings().focus_distance=2.5""")
+            rear_focus = viewport_image(endpoint, tmp_path, "rear-pane-in-focus")
+            _editor(endpoint, "lf.get_render_settings().focus_distance=1")
+            near_focus = viewport_image(endpoint, tmp_path, "near-pane-in-focus")
+
+            def rear_edge(image):
+                y = int(image.height * .32)
+                row = image.crop((int(image.width * .86), y, int(image.width * .98), y + 1))
+                signal = [r - b for r, _, b in row.getdata()]
+                return max((abs(a - b) for a, b in zip(signal, signal[2:])), default=0)
+
+            assert rear_edge(rear_focus) > rear_edge(near_focus)
 
         if not with_mesh:
             def stripe_contrast(name, focal_length, fstop):
@@ -313,8 +653,12 @@ lf.set_node_visualizer_world_transform(node.name, [1.,0.,0.,0.,0.,1.,0.,0.,0.,0.
             stopped_down = stripe_contrast("stopped-down", 70, 32)
             open_lens = stripe_contrast("open-lens", 70, 1.4)
             assert stopped_down > open_lens
-            path = _hdr(tmp_path / "lens-environment.hdr", [128, 64, 32, 129])
-            _settings(endpoint, environment_mode=1, environment_map_path=path)
+            path = tmp_path / "lens-environment.hdr"
+            # A horizontal transition makes an HDRI focus error visible through
+            # the translucent splat. A flat HDRI cannot exercise that behavior.
+            path.write_bytes(b"#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n-Y 4 +X 4\n"
+                             + bytes([160, 32, 16, 129]) * 8 + bytes([32, 16, 160, 129]) * 8)
+            _settings(endpoint, environment_mode=1, environment_map_path=str(path))
             _editor(endpoint, "lf.get_render_settings().depth_of_field=False")
             environment = viewport_image(endpoint, tmp_path, "environment-pinhole", require_green=False)
             _editor(endpoint, "lf.get_render_settings().depth_of_field=True")
@@ -339,7 +683,7 @@ lf.set_node_visualizer_world_transform(node.name, [1.,0.,0.,0.,0.,1.,0.,0.,0.,0.
             time.sleep(2)
             _editor(endpoint, "lf.set_camera((0,0,0), (0,0,-1)); "
                     "s=lf.get_render_settings(); s.focus_distance=6; s.depth_of_field=False; "
-                    "s.apply_appearance_correction=False; s.ppisp_exposure=-2")
+                    "s.apply_appearance_correction=False; s.ppisp_exposure=-2; s.ppisp_gamma_multiplier=1.6")
             for backend in ("3dgs", "3dgut"):
                 _editor(endpoint, f"s=lf.get_render_settings(); s.raster_backend={backend!r}; "
                         "s.depth_of_field=False; s.apply_appearance_correction=False")
@@ -354,3 +698,204 @@ lf.set_node_visualizer_world_transform(node.name, [1.,0.,0.,0.,0.,1.,0.,0.,0.,0.
                 _editor(endpoint, "lf.get_render_settings().focus_distance=1.75")
                 blurred = viewport_image(endpoint, tmp_path, backend + "-ppisp-blurred", require_green=False)
                 assert ImageStat.Stat(patch(blurred)).stddev[0] < ImageStat.Stat(patch(focused)).stddev[0] * .8
+
+
+@pytest.mark.parametrize("appearance", [False, True], ids=["plain", "ppisp"])
+def test_textured_hdri_stays_out_of_focus_through_focused_splats(tmp_path, appearance):
+    from statistics import pstdev
+
+    from PIL import Image
+    from test_api_camera_project_runtime import _editor
+    from viewer_mesh_test_support import viewport_image
+
+    def grey_splat(z, opacity, width):
+        scale = math.log(width)
+        alpha = math.log(opacity / (1.0 - opacity))
+        return (0, 0, z, 0, 0, 0, 0, 0, 0, alpha, scale, scale, scale - 3, 1, 0, 0, 0)
+
+    model = tmp_path / "translucent-dof.ply"
+    _write_splats(model, [grey_splat(3, 0.35, 0.7), grey_splat(6, 0.6, 1.4)])
+    if appearance:
+        _write_lens_ppisp(model.with_suffix(".ppisp"))
+    hdri = tmp_path / "stripes.hdr"
+    red, blue = bytes([160, 32, 16, 129]), bytes([16, 32, 160, 129])
+    hdri.write_bytes(b"#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n-Y 256 +X 4\n"
+                     + (red * 4 + blue * 4) * 128)
+
+    def chroma_contrast(image):
+        region = image.crop((int(image.width * .42), int(image.height * .22),
+                             int(image.width * .58), int(image.height * .35)))
+        return pstdev(r - b for r, _, b in region.getdata())
+
+    with isolated_app(tmp_path) as endpoint:
+        _tool(endpoint, "scene_load_ply", {"path": str(model)})
+        job = _tool(endpoint, "runtime_job_wait", {"job_id": "import.dataset", "timeout_ms": 60000})
+        assert job["success"], job
+        _editor(endpoint, """import lichtfeld as lf
+lf.set_camera((0,0,0), (0,0,-1))
+s=lf.get_render_settings()
+s.show_grid=False
+s.autofocus=False
+s.focal_length_mm=70
+s.lens_scene_units_per_meter=1
+s.focus_distance=6
+s.aperture_fstop=0.1
+""")
+        def python_capture(name):
+            path = tmp_path / f"{name}.png"
+            pixels = tmp_path / f"{name}.rgb"
+            dimensions = tmp_path / f"{name}.size"
+            _editor(endpoint, f"""
+render = lf.capture_viewport()
+assert render is not None
+h, w, c = render.image.shape
+assert c == 3
+with open({str(pixels)!r}, 'wb') as output:
+    output.write(bytes(round(min(1., max(0., v)) * 255) for v in render.image.cpu().flatten().tolist()))
+result = lf.export_viewport_image({str(path)!r}, include_provenance=False)
+with open({str(dimensions)!r}, 'w') as stream:
+    stream.write(f'{{w}} {{h}}')
+""")
+            with Image.open(path) as image:
+                exported = image.convert("RGB")
+            size = tuple(map(int, dimensions.read_text(encoding="utf-8").split()))
+            return exported, Image.frombytes("RGB", size, pixels.read_bytes())
+
+        _settings(endpoint, environment_mode=1, environment_map_path=str(hdri),
+                  depth_of_field=False, apply_appearance_correction=appearance)
+        pinhole = viewport_image(endpoint, tmp_path, "hdri-through-splats-pinhole", require_green=False)
+        captured_pinhole = _image(endpoint)
+        python_pinhole = python_capture("python-pinhole")
+
+        def explicit_exports(suffix):
+            outputs = []
+            for width, height in ((421, 333), (333, 421)):
+                path = tmp_path / f"{width}x{height}-{suffix}.png"
+                _editor(endpoint, f"lf.export_viewport_image({str(path)!r}, width={width}, height={height}, include_provenance=False)")
+                with Image.open(path) as image:
+                    assert image.size == (width, height)
+                    outputs.append(image.convert("RGB"))
+            return outputs
+
+        explicit_pinhole = explicit_exports("pinhole")
+        _editor(endpoint, "lf.get_render_settings().depth_of_field=True")
+        filtered = viewport_image(endpoint, tmp_path, "hdri-through-splats-dof", require_green=False)
+        captured_filtered = _image(endpoint)
+        original_contrast = chroma_contrast(pinhole)
+        assert original_contrast > 10
+        assert chroma_contrast(filtered) < 0.5 * original_contrast
+        assert chroma_contrast(captured_filtered) < 0.5 * chroma_contrast(captured_pinhole)
+        for before, after in zip(python_pinhole, python_capture("python-dof"), strict=True):
+            assert chroma_contrast(after) < 0.5 * chroma_contrast(before)
+            reference = captured_filtered.resize(after.size) if after.size != captured_filtered.size else captured_filtered
+            assert _difference(after, reference) < 1.0
+        for before, after in zip(explicit_pinhole, explicit_exports("dof"), strict=True):
+            assert chroma_contrast(after) < 0.5 * chroma_contrast(before)
+
+        if appearance:
+            # This callback runs on the viewer thread, as a plugin UI action does.
+            export_path = tmp_path / "ui-thread.png"
+            outcome = tmp_path / "ui-thread.txt"
+            _editor(endpoint, f"""
+def capture_on_ui_thread():
+    try:
+        view = lf.capture_viewport()
+        assert view is not None
+        result = lf.export_viewport_image({str(export_path)!r}, width=421, height=333, include_provenance=False)
+        assert result['width'] == 421 and result['height'] == 333
+    except Exception as error:
+        message = str(error)
+    else:
+        message = 'ok'
+    with open({str(outcome)!r}, 'w') as stream:
+        stream.write(message)
+lf.ui.schedule_on_ui_thread(capture_on_ui_thread)
+""")
+            deadline = time.monotonic() + 15
+            while not outcome.exists() and time.monotonic() < deadline:
+                time.sleep(0.05)
+            assert outcome.read_text(encoding="utf-8") == "ok"
+            with Image.open(export_path) as image:
+                assert _difference(image.convert("RGB"), explicit_exports("ui-reference")[0]) < 1.0
+
+
+def test_ppisp_exposure_does_not_change_background_when_enabling_dof(tmp_path):
+    from PIL import ImageStat
+    from test_api_camera_project_runtime import _editor
+    from viewer_mesh_test_support import viewport_image
+
+    model = tmp_path / "ppisp-splat.ply"
+    scale = math.log(.18)
+    _write_splats(model, [(0, 0, 3, 0, 0, 0, .8, -.4, -.4, 2., scale, scale, scale - 3, 1, 0, 0, 0)])
+    _write_lens_ppisp(model.with_suffix(".ppisp"))
+    sky = _hdr(tmp_path / "flat.hdr", [90, 130, 170, 129])
+
+    def region(image, low, high):
+        w, h = image.size
+        return image.crop((int(w * .4), int(h * low), int(w * .6), int(h * high)))
+
+    with isolated_app(tmp_path) as endpoint:
+        _tool(endpoint, "scene_load_ply", {"path": str(model)})
+        job = _tool(endpoint, "runtime_job_wait", {"job_id": "import.dataset", "timeout_ms": 60000})
+        assert job["success"], job
+        _editor(endpoint, """import lichtfeld as lf
+lf.set_camera((0,0,0), (0,0,-1))
+s=lf.get_render_settings()
+s.show_grid=False
+s.autofocus=False
+s.focal_length_mm=70
+s.lens_scene_units_per_meter=1
+s.focus_distance=6
+s.aperture_fstop=.18
+s.ppisp_exposure=-2
+s.ppisp_gamma_multiplier=1.6
+""")
+        _settings(endpoint, environment_mode=1, environment_map_path=sky,
+                  depth_of_field=False, apply_appearance_correction=False)
+        uncorrected = viewport_image(endpoint, tmp_path, "ppisp-sky-raw", require_green=False)
+        _settings(endpoint, apply_appearance_correction=True)
+        corrected = viewport_image(endpoint, tmp_path, "ppisp-sky-pinhole", require_green=False)
+        _editor(endpoint, "lf.get_render_settings().depth_of_field=True")
+        filtered = viewport_image(endpoint, tmp_path, "ppisp-sky-dof", require_green=False)
+        corrected_sky = region(corrected, .055, .1)
+        assert min(ImageStat.Stat(corrected_sky).mean) > 100
+        assert _difference(corrected_sky, region(filtered, .055, .1)) < 2
+        assert _difference(region(corrected, .44, .55), region(uncorrected, .44, .55)) > 4
+        assert _difference(region(corrected, .44, .55), region(filtered, .44, .55)) > 2
+
+
+def test_subpixel_dof_preserves_crossing_transparent_mesh_colors(tmp_path):
+    from test_api_camera_project_runtime import _editor
+    from viewer_mesh_test_support import viewport_image
+
+    with isolated_app(tmp_path) as endpoint:
+        for name, left_z, right_z, color in (
+            ("red", 1.05, 2.35, (.95, .05, .05, .8)),
+            ("green", 2.35, 1.05, (.05, .95, .05, .8)),
+        ):
+            model = tmp_path / f"{name}.gltf"
+            _write_lens_transparent_mesh(model, depth=left_z, right_depth=right_z, left=-1.0, color=color)
+            _editor(endpoint, f"import lichtfeld as lf; lf.load_file({str(model)!r})")
+            job = _tool(endpoint, "runtime_job_wait", {"job_id": "import.dataset", "timeout_ms": 60000})
+            assert job["success"], job
+            _editor(endpoint, f"lf.set_node_visualizer_world_transform({name!r}, "
+                    "[1.,0.,0.,0.,0.,1.,0.,0.,0.,0.,1.,0.,0.,0.,0.,1.], record_history=False)")
+        _editor(endpoint, """lf.set_camera((0,0,0), (0,0,-1))
+s=lf.get_render_settings()
+s.show_grid=False
+s.autofocus=False
+s.focal_length_mm=70
+s.lens_scene_units_per_meter=1
+s.focus_distance=1.7
+s.aperture_fstop=128
+s.mesh_backface_culling=False
+s.mesh_shadow_enabled=False
+s.depth_of_field=False
+""")
+        pinhole = viewport_image(endpoint, tmp_path, "crossing-pinhole", require_green=False)
+        _editor(endpoint, "assert lf.viewport_depth_of_field_available(); lf.get_render_settings().depth_of_field=True")
+        filtered = viewport_image(endpoint, tmp_path, "crossing-dof", require_green=False)
+        w, h = pinhole.size
+        for x in (.2, .7):
+            rect = (int(w * x), int(h * .24), int(w * (x + .1)), int(h * .32))
+            assert _difference(pinhole.crop(rect), filtered.crop(rect)) < 2

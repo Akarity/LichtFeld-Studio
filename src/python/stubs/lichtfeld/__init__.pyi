@@ -1576,11 +1576,9 @@ def get_viewport_render() -> ViewportRender | None:
     """
 
 def capture_viewport() -> ViewportRender | None:
-    """
-    Capture viewport render explicitly (may read back from GPU; clones data, safe to use from background threads)
-    """
+    """Capture the viewport render with depth of field when available."""
 
-def export_viewport_image(path: str, format: str = '', width: int = 0, height: int = 0, transparent: bool = False, jpeg_quality: int = 95, include_provenance: bool = True) -> dict:
+def export_viewport_image(path: str, format: str = '', width: int = 0, height: int = 0, transparent: bool = False, jpeg_quality: int = 95, include_provenance: bool = True, *, dof_supersampling: int = 1) -> dict:
     """
     Export the active viewport image to PNG or JPEG.
 
@@ -1588,10 +1586,14 @@ def export_viewport_image(path: str, format: str = '', width: int = 0, height: i
         path: Output path. The selected format extension is enforced when needed.
         format: 'png', 'jpg', or empty to infer from path.
         width: Target width in pixels. If zero with a positive height, preserves viewport aspect.
-        height: Target height in pixels. If both dimensions are zero, captures the current viewport.
+        height: Target height in pixels. If both dimensions are zero, uses the current viewport size.
+            Opaque exports include active viewport depth of field when available.
         transparent: For PNG only, export straight RGBA from the preview renderer.
         jpeg_quality: JPEG compression quality in [1, 100].
         include_provenance: When true, writes a full Comment stamp on PNG and JPEG; when false, a minimal build stamp is still embedded.
+        dof_supersampling: 1 keeps viewport quality. For opaque exports with active depth of field,
+            2, 3 or 4 render at full sampling with that multiplier on each axis and average
+            back to the requested dimensions. Pixel count and memory grow quadratically.
 
     Returns:
         Dict with path, width, height, channels, format, and transparent.

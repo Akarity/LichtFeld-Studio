@@ -125,26 +125,37 @@ namespace lfs::python {
 
         bool viewportFocusAvailable(const vis::VisualizerImpl& viewer) {
             const auto* rendering = viewer.getRenderingManager();
-            return rendering && !viewer.hasActiveSceneCaptureJob() && rendering->apertureAvailable();
+            return rendering && rendering->apertureAvailable();
         }
 
-        [[nodiscard]] std::optional<vis::ViewportRender> captureViewportRenderThreadSafe() {
-            auto invoke_capture = []() -> std::optional<vis::ViewportRender> {
+        [[nodiscard]] std::optional<vis::ViewportRender> captureViewportRenderThreadSafe(const glm::ivec2 size = {},
+                                                                                         const bool require_composite = false,
+                                                                                         const int dof_supersampling = 1) {
+            auto* const viewer = get_visualizer();
+            auto* const impl = dynamic_cast<vis::VisualizerImpl*>(viewer);
+            const auto capture = [impl, size, require_composite, dof_supersampling] {
+                const auto* renderer = impl ? impl->getRenderingManager() : nullptr;
+                if (renderer) {
+                    const auto settings = renderer->getSettings();
+                    if (require_composite ||
+                        (settings.depth_of_field && settings.aperture_radius > 0.0f && renderer->apertureAvailable()))
+                        return impl->captureCompositedViewportRender(size, dof_supersampling);
+                }
+                if (require_composite)
+                    return std::optional<vis::ViewportRender>{};
                 return vis::capture_viewport_render();
             };
-
-            auto* const viewer = get_visualizer();
             if (!viewer || viewer->isOnViewerThread()) {
-                return invoke_capture();
+                nb::gil_scoped_release release;
+                return capture();
             }
-            if (!viewer->acceptsPostedWork()) {
+            if (!viewer->acceptsPostedWork())
                 return std::nullopt;
-            }
 
             nb::gil_scoped_release release;
             return vis::post_work_and_wait(
                 [viewer](vis::Visualizer::WorkItem work) { return viewer->postWork(std::move(work)); },
-                invoke_capture,
+                capture,
                 []() -> std::optional<vis::ViewportRender> { return std::nullopt; });
         }
 
@@ -863,18 +874,29 @@ namespace lfs::python {
         add_float(&Proxy::autofocus_settle_time, "autofocus_settle_time", "Autofocus settling time",
                   "Seconds for a focus pull to settle within one percent", 2.24, 0.25, 6.0);
         add_bool(&Proxy::autofocus, "autofocus", "Continuous autofocus", "Focus on the visible surface at the center of the viewport", false);
+        add_int(&Proxy::dof_quality, "dof_quality", "Depth of Field Quality",
+                "Sampling quality for defocus, from 1 (fastest) to 4 (full sampling)", vis::default_dof_quality, 1, vis::max_dof_quality);
         add_bool(&Proxy::show_focus_point, "show_focus_point", "Show Focus Point", "Show the locked focus point in the viewport", true);
         add_float(&Proxy::lens_scene_units_per_meter, "lens_scene_units_per_meter", "Lens scale",
                   "Scene units corresponding to one metre for the lens calculation", 1.0, 0.001, 1000.0);
+        const auto set_aperture = [](PropertyObjectRef& ref, const float radius) {
+            if (!vis::validApertureRadius(radius))
+                throw std::invalid_argument("Aperture is outside the supported range");
+            static_cast<Proxy*>(ref.ptr)->aperture_radius = radius;
+        };
         add_float(&Proxy::aperture_radius, "aperture_fstop", "Aperture (f-number)",
-                  "Focal length divided by entrance pupil diameter", vis::fStopFromReferenceRadius(0.01f), 0.0, 128.0);
+                  "Focal length divided by entrance pupil diameter", vis::fStopFromReferenceRadius(vis::default_aperture_radius),
+                  vis::fStopFromReferenceRadius(vis::max_aperture_radius), vis::max_aperture_fstop);
         group.properties.back().getter = [](const PropertyObjectRef& ref) -> std::any {
             return vis::fStopFromReferenceRadius(static_cast<const Proxy*>(ref.ptr)->aperture_radius);
         };
-        group.properties.back().setter = [](PropertyObjectRef& ref, const std::any& value) {
-            static_cast<Proxy*>(ref.ptr)->aperture_radius = vis::referenceRadiusFromFStop(std::any_cast<float>(value));
+        group.properties.back().setter = [set_aperture](PropertyObjectRef& ref, const std::any& value) {
+            set_aperture(ref, vis::referenceRadiusFromFStop(std::any_cast<float>(value)));
         };
-        add_float(&Proxy::aperture_radius, "aperture_radius", "Aperture Radius", "Pupil radius in scene units at the 35 mm reference focal length", 0.01, 0.0, 1.0);
+        add_float(&Proxy::aperture_radius, "aperture_radius", "Aperture Radius", "Pupil radius in scene units at the 35 mm reference focal length", vis::default_aperture_radius, vis::min_aperture_radius, vis::max_aperture_radius);
+        group.properties.back().setter = [set_aperture](PropertyObjectRef& ref, const std::any& value) {
+            set_aperture(ref, std::any_cast<float>(value));
+        };
         add_int_enum(&Proxy::sh_degree, "sh_degree", "SH Degree", "Spherical harmonics degree",
                      {{"0", "0", 0}, {"1", "1", 1}, {"2", "2", 2}, {"3", "3", 3}}, 3);
         add_bool(&Proxy::equirectangular, "equirectangular", "Equirectangular", "Equirectangular projection mode",
@@ -1063,14 +1085,13 @@ namespace lfs::python {
     void PyRenderSettings::set_impl(
         const std::string& name, nb::object value,
         const bool mark_session_dirty) {
+        // A retained Python proxy can outlive a viewport edit or a write
+        // through another proxy. Apply just this property to the live state.
+        if (const auto current = vis::get_render_settings())
+            settings_ = *current;
         std::optional<std::any> previous_value;
         if (mark_session_dirty && !vis::RenderSettingsProxy::isViewportOnly(name)) {
             previous_value = prop_.get_value(name);
-        }
-        if (!vis::RenderSettingsProxy::isViewportOnly(name)) {
-            // Other property writes must preserve the live selection preview.
-            if (const auto current = vis::get_render_settings())
-                settings_.isolate_selected_gaussians = current->isolate_selected_gaussians;
         }
         prop_.setattr(name, value);
         if (name == "raster_backend") {
@@ -1629,7 +1650,8 @@ namespace lfs::python {
                                    int height,
                                    const bool transparent,
                                    const int jpeg_quality,
-                                   const bool include_provenance) {
+                                   const bool include_provenance,
+                                   const int dof_supersampling) {
         auto output_path = core::utf8_to_path(path);
         const auto normalized_format = normalizeExportImageFormat(format, output_path);
         if (transparent && normalized_format != "png") {
@@ -1651,34 +1673,46 @@ namespace lfs::python {
         const bool split_view =
             render_settings && render_settings->split_view_mode != static_cast<int>(vis::SplitViewMode::Disabled);
 
-        core::Tensor image;
-        // Only the live viewport composes split-view panels; every other export renders the scene.
-        if (!transparent && target_width <= 0 && target_height <= 0 && split_view) {
-            auto captured = viewportRenderImageHwc(captureViewportRenderThreadSafe(), true);
-            if (!captured || !captured->is_valid()) {
-                throw std::runtime_error("viewport capture failed");
-            }
-            image = toU8Hwc(std::move(*captured));
-            target_height = static_cast<int>(image.shape()[0]);
-            target_width = static_cast<int>(image.shape()[1]);
-        } else {
-            if (target_width <= 0 && target_height <= 0) {
-                target_width = current_width;
-                target_height = current_height;
-            } else if (target_width <= 0) {
-                target_width = static_cast<int>(std::lround(
-                    static_cast<double>(target_height) *
-                    static_cast<double>(current_width) /
-                    static_cast<double>(current_height)));
-            } else if (target_height <= 0) {
-                target_height = static_cast<int>(std::lround(
-                    static_cast<double>(target_width) *
-                    static_cast<double>(current_height) /
-                    static_cast<double>(current_width)));
-            }
-            target_width = std::max(1, target_width);
-            target_height = std::max(1, target_height);
+        const bool native_size = target_width <= 0 && target_height <= 0;
+        const bool aperture = !transparent && !split_view && render_settings && render_settings->depth_of_field &&
+                              render_settings->aperture_radius > 0.0f &&
+                              onFocusViewerThread(false, viewportFocusAvailable);
+        if (dof_supersampling != 1 && !aperture)
+            throw std::invalid_argument("DoF supersampling requires an opaque export with active depth of field");
+        if (target_width <= 0 && target_height <= 0) {
+            target_width = current_width;
+            target_height = current_height;
+        } else if (target_width <= 0) {
+            target_width = static_cast<int>(std::lround(
+                static_cast<double>(target_height) *
+                static_cast<double>(current_width) /
+                static_cast<double>(current_height)));
+        } else if (target_height <= 0) {
+            target_height = static_cast<int>(std::lround(
+                static_cast<double>(target_width) *
+                static_cast<double>(current_height) /
+                static_cast<double>(current_width)));
+        }
+        target_width = std::max(1, target_width);
+        target_height = std::max(1, target_height);
 
+        core::Tensor image;
+        if (!transparent && (aperture || (native_size && split_view))) {
+            const glm::ivec2 size = native_size ? glm::ivec2{} : glm::ivec2{target_width, target_height};
+            auto captured = captureViewportRenderThreadSafe(size, aperture, dof_supersampling);
+            if (!captured || !captured->image || !captured->image->is_valid())
+                throw std::runtime_error("viewport capture failed");
+            // The offscreen composite owns a fresh HWC tensor. Inferring its
+            // layout would misread heights of 1, 3 or 4 as channel counts.
+            if (aperture) {
+                image = toU8Hwc(std::move(*captured->image));
+            } else {
+                auto split = viewportRenderImageHwc(captured, true);
+                if (!split)
+                    throw std::runtime_error("invalid split viewport layout");
+                image = toU8Hwc(std::move(*split));
+            }
+        } else {
             auto* const viewer = get_visualizer();
             const auto* const rendering_manager = viewer ? viewer->getRenderingManager() : nullptr;
             const bool export_hdr_environment =
@@ -1797,7 +1831,7 @@ namespace lfs::python {
               "Get the most recently captured CPU-visible viewport render if available (does not force GPU readback)");
 
         m.def("capture_viewport", &capture_viewport,
-              "Capture viewport render explicitly (may read back from GPU; clones data, safe to use from background threads)");
+              "Capture the viewport render with depth of field when available.");
 
         m.def("export_viewport_image",
               &export_viewport_image,
@@ -1808,6 +1842,8 @@ namespace lfs::python {
               nb::arg("transparent") = false,
               nb::arg("jpeg_quality") = 95,
               nb::arg("include_provenance") = true,
+              nb::kw_only(),
+              nb::arg("dof_supersampling") = 1,
               R"doc(
 Export the active viewport image to PNG or JPEG.
 
@@ -1815,10 +1851,14 @@ Args:
     path: Output path. The selected format extension is enforced when needed.
     format: 'png', 'jpg', or empty to infer from path.
     width: Target width in pixels. If zero with a positive height, preserves viewport aspect.
-    height: Target height in pixels. If both dimensions are zero, captures the current viewport.
+    height: Target height in pixels. If both dimensions are zero, uses the current viewport size.
+        Opaque exports include active viewport depth of field when available.
     transparent: For PNG only, export straight RGBA from the preview renderer.
     jpeg_quality: JPEG compression quality in [1, 100].
     include_provenance: When true, writes a full Comment stamp on PNG and JPEG; when false, a minimal build stamp is still embedded.
+    dof_supersampling: 1 keeps viewport quality. For opaque exports with active depth of field,
+        2, 3 or 4 render at full sampling with that multiplier on each axis and average
+        back to the requested dimensions. Pixel count and memory grow quadratically.
 
 Returns:
     Dict with path, width, height, channels, format, and transparent.

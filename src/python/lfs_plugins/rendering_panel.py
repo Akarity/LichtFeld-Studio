@@ -74,9 +74,9 @@ BOOL_PROPS = [
 ]
 
 SLIDER_PROPS = [
-    "focus_distance", "aperture_fstop",
+    "focus_distance", "aperture_fstop", "focus_transition", "focus_falloff",
     "lens_scene_units_per_meter", "autofocus_settle_time",
-    "stochastic_max_frames",
+    "stochastic_max_frames", "dof_quality",
     "selection_outline_opacity", "selection_outline_width", "selection_outline_threshold",
     "axes_size", "grid_opacity", "collision_preview_opacity", "camera_frustum_scale", "voxel_size",
     "focal_length_mm", "render_scale", "color_exposure", "environment_exposure", "environment_rotation_degrees",
@@ -91,8 +91,11 @@ SLIDER_PROPS = [
 SCRUB_FIELD_DEFS = {
     "autofocus_settle_time": ScrubFieldSpec(0.25, 6.0, 0.01, "%.2f"),
     "lens_scene_units_per_meter": ScrubFieldSpec(0.001, 1000.0, 0.001, "%.3f", logarithmic=True),
-    "aperture_fstop": ScrubFieldSpec(0.0175, 128.0, 0.001, "%.3f", logarithmic=True),
+    "aperture_fstop": ScrubFieldSpec(0.0175, 128.0, 0.0005, "%.3f", logarithmic=True),
     "focus_distance": ScrubFieldSpec(0.01, 100000.0, 0.01, "%.2f", logarithmic=True),
+    "focus_transition": ScrubFieldSpec(0.0, 20.0, 0.05, "%.2f"),
+    "focus_falloff": ScrubFieldSpec(0.0, 100.0, 1.0, "%.0f"),
+    "dof_quality": ScrubFieldSpec(1, 4, 1, "%d", data_type=int),
     "stochastic_max_frames": ScrubFieldSpec(1, 1024, 1, "%d", data_type=int),
     "selection_outline_opacity": ScrubFieldSpec(0, 1, 0.01, "%.2f"),
     "selection_outline_width": ScrubFieldSpec(1, 12, 0.01, "%.2f"),
@@ -205,8 +208,11 @@ LOCALE_KEY = {
     "depth_of_field": "main_panel.depth_of_field",
     "focus_distance": "main_panel.focus_distance",
     "aperture_fstop": "main_panel.aperture_fstop",
+    "focus_transition": "main_panel.focus_transition",
+    "focus_falloff": "main_panel.focus_falloff",
     "lens_scene_units_per_meter": "main_panel.lens_scene_units_per_meter",
     "autofocus_settle_time": "main_panel.autofocus_settle_time",
+    "dof_quality": "main_panel.dof_quality",
     "show_focus_point": "main_panel.show_focus_point",
     "mip_filter": "main_panel.mip_filter",
     "axes_size": "main_panel.axes_size",
@@ -667,12 +673,16 @@ class RenderingPanel(Panel):
         settings._set_without_session_dirty(prop, value)
         self._mark_view_setting_commit()
 
+    @staticmethod
+    def _slider_value(prop, value):
+        spec = SCRUB_FIELD_DEFS.get(prop)
+        return int(round(float(value))) if spec and spec.data_type is int else float(value)
+
     def _set_render_slider(self, prop, value):
         settings = lf.get_render_settings()
         if settings is None:
             return
-        typed_value = int(round(float(value))) if prop == "stochastic_max_frames" else float(value)
-        settings._set_without_session_dirty(prop, typed_value)
+        settings._set_without_session_dirty(prop, self._slider_value(prop, value))
         self._render_slider_pending = True
 
     def on_update(self, doc):
@@ -1012,8 +1022,7 @@ class RenderingPanel(Panel):
         settings = lf.get_render_settings()
         if not settings:
             return
-        typed_value = int(round(float(value))) if prop == "stochastic_max_frames" else float(value)
-        settings._set_without_session_dirty(prop, typed_value)
+        settings._set_without_session_dirty(prop, self._slider_value(prop, value))
         if self._handle:
             self._handle.dirty(prop)
             if prop == "focal_length_mm":

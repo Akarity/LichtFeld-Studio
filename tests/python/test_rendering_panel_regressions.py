@@ -223,6 +223,9 @@ def test_rendering_panel_slider_marks_view_dirty_on_release(rendering_panel_modu
     set_render_scale(0.7)
     set_render_scale(0.6)
     assert settings.render_scale == pytest.approx(0.6)
+    _, set_quality = model.bindings["dof_quality"]
+    set_quality(3.0)
+    assert type(settings.dof_quality) is int and settings.dof_quality == 3
     assert marks == []
 
     panel._on_body_mouseup(None)
@@ -623,6 +626,7 @@ def test_project_navigation_vertical_does_not_change_global_defaults(rendering_p
 
 @pytest.mark.parametrize("prop,value", [
     ("render_scale", 0.7),
+    ("dof_quality", 3),
     ("environment_exposure", 1.5),
     ("environment_rotation_degrees", 45.0),
     ("color_exposure", 1.2),
@@ -695,7 +699,7 @@ def test_selection_group_color_picker_stays_inside_panel(rendering_panel_module)
 
 
 @pytest.mark.parametrize("prop,value", [("axes_size", 2.0), ("show_grid", True),
-    ("mesh_shadow_resolution", "2048"), ("lod_max_splats", 0),
+    ("mesh_shadow_resolution", "2048"), ("lod_max_splats", 0), ("dof_quality", 2),
     ("selection_outline", False), ("selection_outline_color", [0.0, .604, .733]),
     ("selection_outline_opacity", 1.0), ("selection_outline_width", 2.0),
     ("selection_outline_threshold", .5), ("selection_outline_holes", True)])
@@ -972,7 +976,15 @@ def test_depth_of_field_controls_share_one_conditional_accordion():
     )
     assert panel.find(".//input[@data-checked='depth_of_field']") is not None
     assert content.find(".//input[@data-checked='depth_of_field']") is None
+    quality = content.find(".//input[@data-value='dof_quality']")
+    assert quality is not None and quality.get("type") == "range"
+    assert [quality.get(key) for key in ("min", "max", "step")] == ["1", "4", "1"]
     for slider in ("aperture_fstop", "focus_distance", "autofocus_settle_time",
                    "lens_scene_units_per_meter"):
         assert content.find(f".//input[@data-value='{slider}']") is not None
     assert content.find(".//*[@data-event-click=\"toggle_section('dof_advanced')\"]") is None
+    legacy = content.find(".//*[@data-if='focus_transition > 0 || focus_falloff > 0']")
+    assert legacy is not None
+    for prop in ("focus_transition", "focus_falloff"):
+        assert legacy.find(f".//input[@data-value='{prop}']") is not None
+        assert legacy.find(f".//*[@data-reset-prop='{prop}']") is not None

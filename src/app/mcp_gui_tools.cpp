@@ -433,49 +433,15 @@ namespace lfs::app {
 
         std::expected<std::string, std::string> capture_viewport_from_window(
             vis::VisualizerImpl* viewer_impl,
-            const vis::RenderingManager& rendering_manager,
             const int width,
             const int height,
-            const bool scene_before_overlays = false) {
-            const auto rect = rendering_manager.framebufferViewportRect();
-            if (!rect.valid())
-                return std::unexpected("No rendered viewport image is available yet");
-
-            auto* const window_manager = viewer_impl->getWindowManager();
-            auto* const vulkan_context = window_manager ? window_manager->getVulkanContext() : nullptr;
-            if (!vulkan_context)
-                return std::unexpected("Viewport capture requires a Vulkan window");
-
-            auto capture = vulkan_context->captureAndEndActiveFrameRgba(scene_before_overlays);
+            const bool scene_before_overlays) {
+            auto capture = viewer_impl->captureViewportRgba(scene_before_overlays);
             if (!capture)
-                return std::unexpected(capture.error());
-
-            const int left = std::clamp(rect.top_left.x, 0, capture->width);
-            const int top = std::clamp(rect.top_left.y, 0, capture->height);
-            const int right = std::clamp(left + rect.size.x, left, capture->width);
-            const int bottom = std::clamp(top + rect.size.y, top, capture->height);
-            const int crop_width = right - left;
-            const int crop_height = bottom - top;
-            if (crop_width <= 0 || crop_height <= 0)
-                return std::unexpected("Viewport region lies outside the captured window");
-
-            constexpr int kChannels = 4;
-            std::vector<std::uint8_t> cropped(
-                static_cast<std::size_t>(crop_width) * crop_height * kChannels);
-            for (int row = 0; row < crop_height; ++row) {
-                const auto src = (static_cast<std::size_t>(top + row) * capture->width + left) * kChannels;
-                const auto dst = static_cast<std::size_t>(row) * crop_width * kChannels;
-                std::copy_n(capture->rgba.begin() + static_cast<std::ptrdiff_t>(src),
-                            static_cast<std::size_t>(crop_width) * kChannels,
-                            cropped.begin() + static_cast<std::ptrdiff_t>(dst));
-            }
-
-            return mcp::encode_pixels_to_base64(cropped.data(),
-                                                crop_width,
-                                                crop_height,
-                                                kChannels,
-                                                width,
-                                                height);
+                return std::unexpected(std::string(capture.error().user_message()));
+            return mcp::encode_pixels_to_base64(capture->rgba.data(),
+                                                capture->width, capture->height, 4,
+                                                width, height);
         }
 
         std::expected<std::string, std::string> capture_live_viewport_to_base64(
@@ -490,17 +456,15 @@ namespace lfs::app {
             if (!rendering_manager)
                 return std::unexpected("Viewport capture is not initialized");
 
-            // Meshes are composited after the offscreen splat image. Read the
-            // scene before viewport overlays whenever that pass contributes.
-            const bool has_mesh = rendering_manager->hasVulkanMeshItems();
-            if (!has_mesh) {
+            const bool needs_composite = viewer_impl->canCaptureCompositedViewport();
+            if (!needs_composite) {
                 if (auto image = rendering_manager->captureViewportImage(); image && image->is_valid())
                     return mcp::encode_render_tensor_to_base64(*image, width, height);
             }
 
             // GPU-only scenes also have no offscreen image to read back.
-            return capture_viewport_from_window(viewer_impl, *rendering_manager, width, height,
-                                                has_mesh);
+            return capture_viewport_from_window(viewer_impl, width, height,
+                                                needs_composite);
         }
 
         std::expected<std::string, std::string> capture_full_window_to_base64(

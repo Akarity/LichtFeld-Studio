@@ -57,7 +57,16 @@ added = scene.add_splat('copy', src.means_raw, src.sh0_raw, src.shN_raw,
                         sh_degree=src.max_sh_degree, scene_scale=src.scene_scale)
 assert added >= 0""")
         before = viewport_image(endpoint, tmp_path, "before-removal", require_green=False)
-        _editor(endpoint, "lf.get_scene().remove_node('QA_mesh')")
+        # Removing the mesh on the editor worker used to race the next frame
+        # after switching from a composited capture to the pinhole renderer.
+        for enabled in (True, False):
+            path = tmp_path / f"capture-{enabled}.png"
+            _editor(endpoint, f"lf.get_render_settings().depth_of_field = {enabled}\n"
+                              f"lf.export_viewport_image({str(path)!r}, width=864, height=576, include_provenance=False)")
+            assert path.stat().st_size > 0
+        owner = "lf" if duplicate else "lf.get_scene()"
+        _editor(endpoint, f"{owner}.remove_node('QA_mesh')\n"
+                          "assert all(node.name != 'QA_mesh' for node in lf.get_scene().get_nodes())")
         after = viewport_image(endpoint, tmp_path, "after-removal", require_green=False)
 
     before_core = before.crop((80, 160, before.width - 35, before.height - 50))

@@ -62,6 +62,16 @@
 namespace lfs::vis {
 
     namespace {
+        bool supportsApertureMode(const RenderSettings& settings) {
+            return !settings.orthographic && !settings.equirectangular &&
+                   !settings.depth_view && !settings.normal_view && !settings.point_cloud_mode &&
+                   !settings.show_rings && !settings.show_center_markers &&
+                   lfs::rendering::isVkSplatBackend(settings.raster_backend) &&
+                   settings.scene_upscaler == "native" &&
+                   settings.split_view_mode == SplitViewMode::Disabled &&
+                   settings.transparency_mode == lfs::rendering::GaussianTransparencyMode::AlphaBlend;
+        }
+
         constexpr double kGpuLodRenderCapacityOverhead = 1.20;
         constexpr float kInteractiveResizeRenderScale = 0.33f;
         constexpr auto kTrainingOutputResizeStableDelay = std::chrono::milliseconds(120);
@@ -1996,6 +2006,15 @@ namespace lfs::vis {
                                        splitViewUsesNodeComparison(frame.settings.split_view_mode));
     }
 
+    bool RenderingManager::apertureAvailable() const {
+        // A script can change modes and export before the next viewport frame.
+        // Only scene and device capabilities may come from that previous frame.
+        std::lock_guard lock(settings_mutex_);
+        return supportsApertureMode(settings_) && aperture_available_ &&
+               aperture_materials_supported_ && aperture_resources_supported_ &&
+               (!aperture_requires_ppisp_ || viewportInterop().supportsAperturePpisp());
+    }
+
     RenderingManager::VulkanFrameResult RenderingManager::drawVulkanFrame(const RenderContext& context) {
         LOG_TIMER("renderVulkanFrame");
         if (context.deterministic_export)
@@ -2616,20 +2635,13 @@ namespace lfs::vis {
 
         DirtyMask frame_dirty = dirty_mask_.exchange(0);
         const bool appearance_active = viewportAppearanceCorrectionActive(scene_manager, frame_settings);
-        const bool aperture_available = (context.on_screen || context.viewport_capture) && context.aperture_allowed &&
-                                        context.vulkan_context && (context.viewport_capture || context.vulkan_context->canCopyActiveSceneColor()) &&
-                                        context.vulkan_context->canSampleSceneDepth() &&
-                                        !context.preparing_import && !is_training &&
-                                        scene_manager && !scene_manager->hasDataset() &&
-                                        !frame_settings.orthographic && !frame_settings.equirectangular &&
-                                        !frame_settings.depth_view && !frame_settings.normal_view && !frame_settings.point_cloud_mode &&
-                                        !frame_settings.show_rings && !frame_settings.show_center_markers &&
-                                        lfs::rendering::isVkSplatBackend(frame_settings.raster_backend) &&
-                                        frame_settings.scene_upscaler == "native" &&
-                                        frame_settings.split_view_mode == SplitViewMode::Disabled &&
-                                        frame_settings.transparency_mode == lfs::rendering::GaussianTransparencyMode::AlphaBlend &&
-                                        !has_point_cloud &&
-                                        (has_meshes || has_visible_gaussian_model);
+        const bool scene_supports_aperture =
+            (context.on_screen || context.viewport_capture) && context.aperture_allowed &&
+            context.vulkan_context && (context.viewport_capture || context.vulkan_context->canCopyActiveSceneColor()) &&
+            context.vulkan_context->canSampleSceneDepth() && !context.preparing_import && !is_training &&
+            scene_manager && !scene_manager->hasDataset() && !has_point_cloud &&
+            (has_meshes || has_visible_gaussian_model);
+        const bool aperture_available = scene_supports_aperture && supportsApertureMode(frame_settings);
         if (context.on_screen)
             viewportInterop().rearmAperturePpispIfRequested();
         const bool ppisp_supported = !appearance_active || viewportInterop().supportsAperturePpisp();
@@ -2637,7 +2649,7 @@ namespace lfs::vis {
                                        frame_settings.depth_of_field &&
                                        frame_settings.aperture_radius > 0.0f;
         if (context.on_screen || context.viewport_capture) {
-            aperture_available_ = aperture_available;
+            aperture_available_ = scene_supports_aperture;
             aperture_requires_ppisp_ = appearance_active;
             aperture_enabled_ = aperture_eligible;
         }
