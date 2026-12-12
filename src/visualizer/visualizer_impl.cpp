@@ -45,6 +45,7 @@
 #include "project/project_switch_error.hpp"
 #include "python/python_runtime.hpp"
 #include "python/runner.hpp"
+#include "rendering/aperture_optics.hpp"
 #include "rendering/coordinate_conventions.hpp"
 #include "rendering/model_renderability.hpp"
 #include "rendering/scene_upscaler_registry.hpp"
@@ -1238,6 +1239,16 @@ namespace lfs::vis {
 
             if (!window_manager_)
                 return std::nullopt;
+            if (hasLensEffects(rendering_manager_->getSettings()) && rendering_manager_->apertureAvailable()) {
+                // A raw splat readback omits the environment and lens passes.
+                // Keep the previous project thumbnail if no frame is available.
+                try {
+                    return captureCompositedViewportRender();
+                } catch (const std::exception& e) {
+                    LOG_WARN("Composited viewport preview unavailable: {}", e.what());
+                    return std::nullopt;
+                }
+            }
             ViewportRegion region;
             if (gui_manager_) {
                 const auto pos = gui_manager_->getSceneRenderViewportPos();

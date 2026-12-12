@@ -2824,7 +2824,7 @@ namespace lfs::app {
                     .long_running = true,
                     .user_visible = true,
                 }},
-            [viewer, viewer_impl](const json&) -> json {
+            [viewer](const json&) -> json {
                 auto before = post_and_wait(
                     viewer, [viewer] {
                         return viewer->projectGetInfo();
@@ -2842,8 +2842,10 @@ namespace lfs::app {
                 }
                 const auto expected_path =
                     before->path->lexically_normal();
-                auto result = post_render_and_wait(
-                    viewer_impl, [viewer] {
+                // Project thumbnails can start an offscreen frame. Like UI
+                // saves, run between frames, never inside swapchain recording.
+                auto result = post_and_wait(
+                    viewer, [viewer] {
                         return viewer->projectSave(
                             true);
                     });
@@ -2908,9 +2910,9 @@ namespace lfs::app {
                         "The destination path could not be resolved.",
                         path_error.message());
                 }
-                auto result = post_render_and_wait(
-                    viewer_impl, [viewer, viewer_impl, path,
-                                  explicit_destination] {
+                auto result = post_and_wait(
+                    viewer, [viewer, viewer_impl, path,
+                             explicit_destination] {
                         return explicit_destination
                                    ? viewer_impl->projectSaveAsExplicit(path, true)
                                    : viewer->projectSaveAs(path, true);
