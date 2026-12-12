@@ -3325,11 +3325,11 @@ namespace lfs::app {
                     if (panel_id.empty())
                         return lfs::from_legacy_expected(
                             capture_after_gui_render(viewer, [viewer, width, height]() { return capture_full_window_to_base64(viewer, width, height); }), lfs::LegacyErrorContext{
-                                                                                                                                                                    .code = lfs::ErrorCode::Unavailable,
-                                                                                                                                                                    .domain = lfs::ErrorDomain::MCP,
-                                                                                                                                                                    .operation = "Capture composited app window",
-                                                                                                                                                                    .source = LFS_SOURCE_SITE_CURRENT(),
-                                                                                                                                                                });
+                                                                                                                                                              .code = lfs::ErrorCode::Unavailable,
+                                                                                                                                                              .domain = lfs::ErrorDomain::MCP,
+                                                                                                                                                              .operation = "Capture composited app window",
+                                                                                                                                                              .source = LFS_SOURCE_SITE_CURRENT(),
+                                                                                                                                                          });
                     auto promise = std::make_shared<std::promise<lfs::Result<vis::VulkanContext::WindowCapture>>>();
                     auto future = promise->get_future();
                     const auto accepted = capture_after_gui_render(viewer, [viewer, panel_id, promise]() -> lfs::Result<bool> {

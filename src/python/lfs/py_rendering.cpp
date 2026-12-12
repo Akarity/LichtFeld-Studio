@@ -25,11 +25,12 @@
 #include "rendering/render_constants.hpp"
 #include "rendering/rendering.hpp"
 #include "scene/scene_render_state.hpp"
-#include "visualizer/internal/viewport.hpp"
 #include "visualizer/input/input_controller.hpp"
+#include "visualizer/internal/viewport.hpp"
 #include "visualizer/ipc/render_settings_convert.hpp"
 #include "visualizer/ipc/view_context.hpp"
 #include "visualizer/post_work_utils.hpp"
+#include "visualizer/rendering/aperture_optics.hpp"
 #include "visualizer/rendering/rendering_manager.hpp"
 #include "visualizer/rendering/viewport_appearance_correction.hpp"
 #include "visualizer/visualizer.hpp"
@@ -857,10 +858,23 @@ namespace lfs::python {
         group.properties.back().flags = core::prop::PROP_READONLY;
         group.properties.back().setter = {};
         add_float(&Proxy::focus_distance, "focus_distance", "Focus Distance", "Focus distance in scene units", 3.0, 0.01, 100000.0);
-        add_float(&Proxy::focus_transition, "focus_transition", "In-Focus Range", "Total width of the sharp depth range in scene units", 1.0, 0.0, 20.0);
-        add_float(&Proxy::focus_falloff, "focus_falloff", "Focus Falloff Softness", "Softness of the transition from sharp to blurred, in percent", 65.0, 0.0, 100.0);
+        add_float(&Proxy::focus_transition, "focus_transition", "In-Focus Range", "Total width of the sharp depth range in scene units", 0.0, 0.0, 20.0);
+        add_float(&Proxy::focus_falloff, "focus_falloff", "Focus Falloff Softness", "Softness of the transition from sharp to blurred, in percent", 0.0, 0.0, 100.0);
+        add_float(&Proxy::autofocus_settle_time, "autofocus_settle_time", "Autofocus settling time",
+                  "Seconds for a focus pull to settle within one percent", 2.24, 0.25, 6.0);
+        add_bool(&Proxy::autofocus, "autofocus", "Continuous autofocus", "Focus on the visible surface at the center of the viewport", false);
         add_bool(&Proxy::show_focus_point, "show_focus_point", "Show Focus Point", "Show the locked focus point in the viewport", true);
-        add_float(&Proxy::aperture_radius, "aperture_radius", "Aperture Radius", "Aperture radius in scene units", 0.01, 0.0, 1.0);
+        add_float(&Proxy::lens_scene_units_per_meter, "lens_scene_units_per_meter", "Lens scale",
+                  "Scene units corresponding to one metre for the lens calculation", 1.0, 0.001, 1000.0);
+        add_float(&Proxy::aperture_radius, "aperture_fstop", "Aperture (f-number)",
+                  "Focal length divided by entrance pupil diameter", vis::fStopFromReferenceRadius(0.01f), 0.0, 128.0);
+        group.properties.back().getter = [](const PropertyObjectRef& ref) -> std::any {
+            return vis::fStopFromReferenceRadius(static_cast<const Proxy*>(ref.ptr)->aperture_radius);
+        };
+        group.properties.back().setter = [](PropertyObjectRef& ref, const std::any& value) {
+            static_cast<Proxy*>(ref.ptr)->aperture_radius = vis::referenceRadiusFromFStop(std::any_cast<float>(value));
+        };
+        add_float(&Proxy::aperture_radius, "aperture_radius", "Aperture Radius", "Pupil radius in scene units at the 35 mm reference focal length", 0.01, 0.0, 1.0);
         add_int_enum(&Proxy::sh_degree, "sh_degree", "SH Degree", "Spherical harmonics degree",
                      {{"0", "0", 0}, {"1", "1", 1}, {"2", "2", 2}, {"3", "3", 3}}, 3);
         add_bool(&Proxy::equirectangular, "equirectangular", "Equirectangular", "Equirectangular projection mode",
@@ -936,7 +950,7 @@ namespace lfs::python {
                      {{"Manual", "MANUAL", 0}, {"Auto", "AUTO", 1}}, 1);
 
         using PPISP = vis::PPISPOverrides;
-        const auto add_ppisp_float = [&](float PPISP::*member, const char* id, const char* name,
+        const auto add_ppisp_float = [&](float PPISP::* member, const char* id, const char* name,
                                          const char* desc, double def, double min_v, double max_v) {
             PropertyMeta meta;
             meta.id = id;
@@ -955,7 +969,7 @@ namespace lfs::python {
             group.properties.push_back(std::move(meta));
         };
 
-        const auto add_ppisp_bool = [&](bool PPISP::*member, const char* id, const char* name,
+        const auto add_ppisp_bool = [&](bool PPISP::* member, const char* id, const char* name,
                                         const char* desc, bool def) {
             PropertyMeta meta;
             meta.id = id;
@@ -2047,40 +2061,40 @@ Args:
             onFocusViewerThread(false, [](vis::VisualizerImpl& viewer) {
                 auto* input = viewer.getInputController();
                 if (!input || !viewportFocusAvailable(viewer) ||
-                    !viewer.getRenderingManager()->getSettings().depth_of_field) {
+                    !viewer.getRenderingManager()->getSettings().depth_of_field ||
+                    viewer.getRenderingManager()->getSettings().autofocus) {
                     return false;
                 }
                 input->beginFocusPick();
                 return true;
             });
         });
-        m.def("release_viewport_focus_point", [] {
-            onFocusViewerThread(false, [](vis::VisualizerImpl& viewer) {
-                auto* renderer = viewer.getRenderingManager();
-                if (!renderer) {
-                    return false;
-                }
-                auto settings = renderer->getSettings();
-                if (!settings.focus_point_locked) {
-                    return false;
-                }
-                settings.focus_distance = viewer.effectiveFocusDistance(settings);
-                settings.focus_point_locked = false;
-                if (!renderer->updateSettingsFromUser(settings)) {
-                    return false;
-                }
-                viewer.projectMarkSessionChapterCommitted("VIEW");
-                return true;
-            });
-        }, "Release the viewport focus point, preserving the current focus distance.");
-        m.def("viewport_focus_distance", [] {
-            return onFocusViewerThread(std::optional<float>{}, [](const vis::VisualizerImpl& viewer) -> std::optional<float> {
-                if (!viewportFocusAvailable(viewer)) {
-                    return std::nullopt;
-                }
-                return viewer.effectiveFocusDistance(viewer.getRenderingManager()->getSettings());
-            });
-        }, "Get the viewport focus distance along the camera axis, in scene units.");
+        m.def("release_viewport_focus_point", [] { onFocusViewerThread(false, [](vis::VisualizerImpl& viewer) {
+                                                       auto* renderer = viewer.getRenderingManager();
+                                                       if (!renderer) {
+                                                           return false;
+                                                       }
+                                                       auto settings = renderer->getSettings();
+                                                       if (!settings.focus_point_locked) {
+                                                           return false;
+                                                       }
+                                                       settings.focus_distance = viewer.effectiveFocusDistance(settings);
+                                                       settings.focus_point_locked = false;
+                                                       if (!renderer->updateSettingsFromUser(settings)) {
+                                                           return false;
+                                                       }
+                                                       viewer.projectMarkSessionChapterCommitted("VIEW");
+                                                       return true;
+                                                   }); }, "Release the viewport focus point, preserving the current focus distance.");
+        m.def("viewport_focus_distance", [] { return onFocusViewerThread(std::optional<float>{}, [](const vis::VisualizerImpl& viewer) -> std::optional<float> {
+                                                  if (!viewportFocusAvailable(viewer)) {
+                                                      return std::nullopt;
+                                                  }
+                                                  const auto settings = viewer.getRenderingManager()->getSettings();
+                                                  if (settings.autofocus)
+                                                      return std::nullopt;
+                                                  return viewer.effectiveFocusDistance(settings);
+                                              }); }, "Get the manual or locked axial focus distance in scene units, or None during GPU autofocus.");
         m.def("viewport_focus_pick_pending", [] {
             return onFocusViewerThread(false, [](const vis::VisualizerImpl& viewer) {
                 const auto* input = viewer.getInputController();

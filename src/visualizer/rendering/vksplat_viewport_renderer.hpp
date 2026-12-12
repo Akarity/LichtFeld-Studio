@@ -59,6 +59,8 @@ namespace lfs::vis {
 
     public:
         struct RenderResult {
+            VkImageView aperture_background = VK_NULL_HANDLE;
+            VkImageView aperture_background_depth = VK_NULL_HANDLE;
             VkImage image = VK_NULL_HANDLE;
             VkImageView image_view = VK_NULL_HANDLE;
             VkImageLayout image_layout = VK_IMAGE_LAYOUT_UNDEFINED;
@@ -132,8 +134,9 @@ namespace lfs::vis {
             Preview = 3,
             VrLeft = 4,
             VrRight = 5,
+            ApertureBackground = 6,
         };
-        static_assert(OutputSlotRing::kOutputSlotCount == static_cast<std::size_t>(OutputSlot::VrRight) + 1);
+        static_assert(OutputSlotRing::kOutputSlotCount == static_cast<std::size_t>(OutputSlot::ApertureBackground) + 1);
 
         struct SelectionMaskRequest {
             lfs::rendering::FrameView frame_view;

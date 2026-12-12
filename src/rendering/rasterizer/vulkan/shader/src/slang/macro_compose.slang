@@ -1,8 +1,9 @@
 // HiGS composes FP16 color partials in FP32. Exact median depth keeps
 // independent FP32 transmittance across batches and waves: a rounded color
-// partial cannot decide which batch crosses 0.5. Replay stops at the first
-// exact crossing. The ordinary focus-pick path keeps its batch approximation.
+// partial cannot decide which batch crosses 0.5. Depth-only replay stops at
+// that crossing. Lens replay continues to composite the disoccluded layer.
 
+#include "aperture_layer.inc"
 #include "config.slang"
 
 import utils;
@@ -84,7 +85,7 @@ bool depth_intersects_pixels(Splat_2D_AlphaBlend g, uint2 origin, uint2 maximum,
 #endif
                                 inout float4 curr_pixel_state,
                                 inout float median_depth,
-                                inout bool thread_active) {
+                                inout bool thread_active, inout ApertureLayer behind, float aperture_pixels, float image_height) {
     const uint lane = WaveGetLaneIndex();
     const uint width = WaveGetLaneCount();
     for (uint block = range_start; block < range_end && WaveActiveAnyTrue(thread_active); block += width) {
@@ -126,6 +127,8 @@ bool depth_intersects_pixels(Splat_2D_AlphaBlend g, uint2 origin, uint2 maximum,
             if (!thread_active || !overlaps)
                 continue;
 
+            if (aperture_pixels > 0.0f)
+                g.rgb = clamp(read_t3_float3(int32_t(slot), rgb), float3(0.0f), float3(MAX_BLEND_COLOR));
             float4 gauss_rgba;
             if (!spark_rad_opacity_path && splat_render_profile == 0u) {
                 const float2 delta = center_pix_coord - g.xy_vs;
@@ -133,7 +136,7 @@ bool depth_intersects_pixels(Splat_2D_AlphaBlend g, uint2 origin, uint2 maximum,
                 const float power = 0.5f * (conic.x * delta.x * delta.x + conic.z * delta.y * delta.y) + conic.y * delta.x * delta.y;
                 const float alpha = power < 0.0f || power > support ? 0.0f
                                                                     : min(g.inv_cov_vs_opacity.w * exp(-power), ALPHA_BLEND_MAX_OPACITY);
-                gauss_rgba = float4(0.0f, 0.0f, 0.0f, alpha);
+                gauss_rgba = float4(g.rgb * alpha, alpha);
             } else {
                 gauss_rgba = spark_rad_opacity_path
                                  ? evaluate_splat_spark_rad(g, center_pix_coord)
@@ -198,16 +201,22 @@ bool depth_intersects_pixels(Splat_2D_AlphaBlend g, uint2 origin, uint2 maximum,
             gauss_rgba = apply_selection_overlay(gauss_rgba, sel_status, selection_colors);
 #endif
 
+            if (aperture_pixels > 0.0f)
+                blend_aperture_layer(behind, gauss_rgba, splat_depth, aperture_pixels, image_height, g.inv_cov_vs_opacity.xyz);
+            if (aperture_pixels > 0.0f && median_depth < FAR_DEPTH) {
+                thread_active = behind.state.a >= 0.0001f;
+                continue;
+            }
             const float3 color = curr_pixel_state.rgb + gauss_rgba.rgb * curr_pixel_state.a;
             const float transmittance = curr_pixel_state.a * (1.0f - gauss_rgba.a);
             if (median_depth >= FAR_DEPTH &&
                 curr_pixel_state.a > 0.5f &&
                 transmittance <= 0.5f) {
                 median_depth = splat_depth;
-                thread_active = false;
+                thread_active = aperture_pixels > 0.0f;
             }
             curr_pixel_state = float4(color, transmittance);
-            if (transmittance < 0.0001f) {
+            if (transmittance < 0.0001f && aperture_pixels <= 0.0f) {
                 thread_active = false;
                 continue;
             }
@@ -262,6 +271,13 @@ bool depth_intersects_pixels(Splat_2D_AlphaBlend g, uint2 origin, uint2 maximum,
     float4 curr_pixel_state;
     float median_depth;
     float depth_transmittance;
+    const uint2 size = uint2(uniforms.image_width, uniforms.image_height);
+    const uint2 layer_size = aperture_size(size);
+    const uint layer_count = layer_size.x * layer_size.y;
+    const uint layer_pixel = aperture_index(output_pixel, size);
+    const bool peel = uniforms.aperture_pixels > 0.0f && aperture_lane(output_pixel);
+    const uint transmittance_offset = uniforms.aperture_pixels > 0.0f ? LFS_APERTURE_WORDS * layer_count : 0u;
+    ApertureLayer behind = empty_aperture_layer();
     if (!is_inside || (uniforms.depth_wave == 0u && uniforms.wave_base == 0u)) {
         curr_pixel_state = float4(0.0f, 0.0f, 0.0f, 1.0f);
         median_depth = FAR_DEPTH;
@@ -269,7 +285,9 @@ bool depth_intersects_pixels(Splat_2D_AlphaBlend g, uint2 origin, uint2 maximum,
     } else {
         curr_pixel_state = final_pixel_state[pix_id];
         median_depth = final_pixel_depth[pix_id];
-        depth_transmittance = exact_depth ? exact_depth_transmittance[pix_id] : 1.0f;
+        depth_transmittance = exact_depth ? exact_depth_transmittance[transmittance_offset + pix_id] : 1.0f;
+        if (peel)
+            behind = load_aperture_layer(exact_depth_transmittance, 0u, layer_count, layer_pixel);
     }
     bool thread_active = is_inside && curr_pixel_state.a >= 0.0001f;
     const uint32_t local_tile_mask = 1u << local_tile_idx;
@@ -282,7 +300,7 @@ bool depth_intersects_pixels(Splat_2D_AlphaBlend g, uint2 origin, uint2 maximum,
         const uint macro_end = uint(max(macro_ranges[macro_tile_idx + 1u], int32_t(macro_begin)));
 
         float4 replay_state = float4(0.0f, 0.0f, 0.0f, depth_transmittance);
-        bool replay_active = is_inside && exact_depth && median_depth >= FAR_DEPTH;
+        bool replay_active = is_inside && exact_depth && (median_depth >= FAR_DEPTH || (peel && behind.state.a >= 0.0001f));
         for (uint depth_batch = wave_walk_begin; depth_batch < wave_walk_end; ++depth_batch) {
             if ((macro_batch_active_mask[depth_batch] & local_tile_mask) == 0u)
                 continue;
@@ -299,7 +317,7 @@ bool depth_intersects_pixels(Splat_2D_AlphaBlend g, uint2 origin, uint2 maximum,
 #endif
                          replay_state,
                          median_depth,
-                         replay_active);
+                         replay_active, behind, peel ? uniforms.aperture_pixels : 0.0f, float(uniforms.image_height));
         }
         depth_transmittance = replay_state.a;
     }
@@ -338,7 +356,9 @@ bool depth_intersects_pixels(Splat_2D_AlphaBlend g, uint2 origin, uint2 maximum,
     // Out-of-output lanes still participate in depth wave broadcasts, but
     // crop-leading unsigned coordinates must never alias a valid output pixel.
     if (is_inside) {
-        exact_depth_transmittance[pix_id] = exact_depth ? depth_transmittance : 0.0f;
+        if (peel)
+            store_aperture_layer(exact_depth_transmittance, 0u, layer_count, layer_pixel, behind);
+        exact_depth_transmittance[transmittance_offset + pix_id] = exact_depth ? depth_transmittance : 0.0f;
         final_pixel_state[pix_id] = curr_pixel_state;
         final_pixel_depth[pix_id] = median_depth;
     }

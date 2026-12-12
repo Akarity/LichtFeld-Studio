@@ -123,14 +123,22 @@ namespace lfs::vis {
     };
 
     struct VulkanViewportPassParams {
+        // Two cascaded first-order lens stages settle to within 1% in seven time constants.
+        static constexpr float autofocus_settle_constants = 7.0f;
+
         std::size_t frame_slot = 0;
         const VulkanContext::Frame* aperture_frame = nullptr;
         bool aperture_enabled = false;
         bool aperture_depth_ready = false;
+        VkImageView aperture_background = VK_NULL_HANDLE;
+        VkImageView aperture_background_depth = VK_NULL_HANDLE;
+        glm::ivec2 aperture_splat_size{0};
+        bool autofocus = false;
+        float autofocus_settle_time = 2.24f;
         float aperture_focus_distance = 1.0f;
         float aperture_radius = 0.0f;
-        float aperture_focus_transition = 1.0f;
-        float aperture_focus_falloff = 0.65f;
+        float aperture_focus_transition = 0.0f;
+        float aperture_focus_falloff = 0.0f;
         float aperture_focal_length = 35.0f;
         glm::vec2 viewport_pos{0.0f, 0.0f};
         glm::vec2 viewport_size{0.0f, 0.0f};

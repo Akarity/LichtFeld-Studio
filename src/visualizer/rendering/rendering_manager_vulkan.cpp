@@ -19,6 +19,7 @@
 #include "io/pipelined_image_loader.hpp"
 #include "model_renderability.hpp"
 #include "point_cloud_vulkan_renderer.hpp"
+#include "rendering/aperture_optics.hpp"
 #include "rendering/environment_image.hpp"
 #include "rendering/environment_math.hpp"
 #include "rendering/export_post_process.hpp"
@@ -2603,6 +2604,15 @@ namespace lfs::vis {
         }
 
         DirtyMask frame_dirty = dirty_mask_.exchange(0);
+        // Lens reconstruction requires the unblended color and matching depth of
+        // geometry contributors. Appearance-corrected splats and blended mesh
+        // fragments do not yet provide those inputs.
+        const bool aperture_blended_mesh = std::any_of(
+            scene_state.meshes.begin(), scene_state.meshes.end(), [](const auto& visible) {
+                return visible.mesh && std::any_of(visible.mesh->materials.begin(), visible.mesh->materials.end(),
+                                                   [](const auto& material) { return material.alpha_mode == core::AlphaMode::Blend; });
+            });
+        const bool appearance_active = viewportAppearanceCorrectionActive(scene_manager, frame_settings);
         const bool aperture_available = context.on_screen && context.aperture_allowed &&
                                         context.vulkan_context && context.vulkan_context->canCopyActiveSceneColor() &&
                                         context.vulkan_context->canSampleSceneDepth() &&
@@ -2615,7 +2625,10 @@ namespace lfs::vis {
                                         frame_settings.scene_upscaler == "native" &&
                                         frame_settings.split_view_mode == SplitViewMode::Disabled &&
                                         frame_settings.transparency_mode == lfs::rendering::GaussianTransparencyMode::AlphaBlend &&
-                                        !has_point_cloud && (has_meshes || has_visible_gaussian_model);
+                                        !has_point_cloud && !aperture_blended_mesh &&
+                                        (!has_visible_gaussian_model ||
+                                         !appearance_active) &&
+                                        (has_meshes || has_visible_gaussian_model);
         const bool aperture_eligible = aperture_available && frame_settings.depth_of_field &&
                                        frame_settings.aperture_radius > 0.0f;
         if (context.on_screen) {
@@ -2634,7 +2647,7 @@ namespace lfs::vis {
             frame_dirty |= DirtyFlag::CAMERA;
         }
         constexpr DirtyMask projection_dirty =
-            DirtyFlag::CAMERA | DirtyFlag::SPLATS | DirtyFlag::VIEWPORT | DirtyFlag::SPLIT_VIEW;
+            DirtyFlag::CAMERA | DirtyFlag::SPLATS | DirtyFlag::MESH | DirtyFlag::VIEWPORT | DirtyFlag::SPLIT_VIEW;
         if ((frame_dirty & projection_dirty) != 0) {
             ++viewport_projection_generation_;
             if (viewport_projection_generation_ == 0) {
@@ -4802,6 +4815,15 @@ namespace lfs::vis {
                 // paths which can restrict HiGS depth replay to selected tiles.
                 request.require_exact_depth = true;
                 request.exact_depth_sample_mask.clear();
+                if (!request.overlay.markers.show_center_markers && !request.overlay.markers.show_rings &&
+                    request.transparency_mode == lfs::rendering::GaussianTransparencyMode::AlphaBlend) {
+                    const auto& camera = request.frame_view;
+                    const float focal_mm = lensFocalLengthMm(camera.getCameraIntrinsics().focal_y,
+                                                             static_cast<float>(camera.cameraSize().y),
+                                                             camera.focal_length_mm);
+                    request.viewport_aperture_radius = aperturePupilRadius(frame_settings.aperture_radius, focal_mm,
+                                                                           frame_settings.lens_scene_units_per_meter);
+                }
             }
             request.raster_backend =
                 lfs::rendering::normalizeViewerRasterBackend(request.raster_backend, request.gut);
@@ -5052,6 +5074,9 @@ namespace lfs::vis {
                                 populate_split_mesh_panels(mesh_frame);
                                 if (render_result.depth_image_view != VK_NULL_HANDLE) {
                                     mesh_frame.aperture_depth_ready = render_result.full_exact_depth;
+                                    mesh_frame.aperture_background = render_result.aperture_background;
+                                    mesh_frame.aperture_background_depth = render_result.aperture_background_depth;
+                                    mesh_frame.aperture_splat_size = render_result.size;
                                     mesh_frame.depth_blit.external_image_view = render_result.depth_image_view;
                                     mesh_frame.depth_blit.external_image_generation = render_result.depth_generation;
                                     mesh_frame.depth_blit.depth_is_ndc = false;
@@ -5115,7 +5140,7 @@ namespace lfs::vis {
                             };
                         };
 
-                        if (frame_settings.apply_appearance_correction) {
+                        if (appearance_active) {
                             auto image = transparent_viewer_compositing
                                              ? vksplat_viewport_renderer_->readOutputImageRgba(
                                                    *context.vulkan_context,
@@ -5313,6 +5338,7 @@ namespace lfs::vis {
 
                     const DirtyMask non_overlay_dirty = frame_dirty & ~DirtyFlag::SELECTION;
                     const bool can_rerender_selection_overlay =
+                        request.viewport_aperture_radius <= 0.0f &&
                         request.transparency_mode == lfs::rendering::GaussianTransparencyMode::AlphaBlend &&
                         // Object contour membership is classified during projection.
                         // Reusing its flags after a tree selection change retains

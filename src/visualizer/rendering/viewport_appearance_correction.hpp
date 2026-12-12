@@ -17,6 +17,9 @@ namespace lfs::vis {
 
     class SceneManager;
 
+    [[nodiscard]] bool viewportAppearanceCorrectionActive(
+        SceneManager* scene_manager, const RenderSettings& settings);
+
     [[nodiscard]] LFS_VIS_API std::shared_ptr<lfs::core::Tensor> applyViewportAppearanceCorrection(
         std::shared_ptr<lfs::core::Tensor> image,
         SceneManager* scene_manager,

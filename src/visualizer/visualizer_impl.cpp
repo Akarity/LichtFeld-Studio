@@ -85,7 +85,7 @@ namespace lfs::vis {
         if (settings.focus_point_locked) {
             const float distance = glm::dot(settings.focus_point - viewport_.getTranslation(),
                                             rendering::cameraForward(viewport_.getRotationMatrix()));
-            if (std::isfinite(distance)) {
+            if (std::isfinite(distance) && distance > 0.0f) {
                 return std::max(distance, 0.01f);
             }
         }

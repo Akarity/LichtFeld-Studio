@@ -645,6 +645,8 @@ namespace lfs::vis {
                 return "vr_left";
             case VksplatViewportRenderer::OutputSlot::VrRight:
                 return "vr_right";
+            case VksplatViewportRenderer::OutputSlot::ApertureBackground:
+                return "aperture-background";
             }
             return "unknown";
         }
@@ -897,7 +899,7 @@ namespace lfs::vis {
 
         [[nodiscard]] std::size_t outputSlotIndex(const VksplatViewportRenderer::OutputSlot slot) {
             constexpr std::size_t kOutputSlotEnumCount =
-                static_cast<std::size_t>(VksplatViewportRenderer::OutputSlot::VrRight) + 1;
+                static_cast<std::size_t>(VksplatViewportRenderer::OutputSlot::ApertureBackground) + 1;
             const std::size_t index = static_cast<std::size_t>(slot);
             if (index >= kOutputSlotEnumCount) [[unlikely]] {
                 throw std::out_of_range(std::format(
@@ -1991,7 +1993,7 @@ namespace lfs::vis {
             float depth_min = 0.0f;
             float depth_max = 1.0f;
             std::uint32_t depth_visualization_mode = 0;
-            float pad2 = 0.0f;
+            std::uint32_t background_layer = 0;
             float color_exposure = 1.0f;
             std::uint32_t color_tonemapping = 0;
             std::uint32_t splat_render_profile = 0;
@@ -6130,7 +6132,7 @@ namespace lfs::vis {
         };
         const OutputImagePool::Key depth_key{
             .format = VK_FORMAT_R32_SFLOAT,
-            .extent = extent,
+            .extent = {extent.width, output_slot == OutputSlot::ApertureBackground ? 3u * extent.height : extent.height},
             .usage = kExternalImageUsage,
             .external = true,
         };
@@ -6143,7 +6145,7 @@ namespace lfs::vis {
                 return hit;
             }
             VulkanContext::ExternalImage created{};
-            if (!context.createExternalImage(extent,
+            if (!context.createExternalImage(key.extent,
                                              key.format,
                                              created,
                                              "vulkan.vksplat.output_pool",
@@ -6609,14 +6611,15 @@ namespace lfs::vis {
                                          static_cast<std::uint32_t>(writes.size()),
                                          writes.data());
         ComposePushConstants push{
-            .width = uniforms.image_width,
-            .height = uniforms.image_height,
+            .width = static_cast<uint32_t>(output.size.x),
+            .height = static_cast<uint32_t>(output.size.y),
             .transparent_background = transparent_background ? 1u : 0u,
             .depth_view = depth_view ? 1u : 0u,
             .background = glm::vec4(background, 1.0f),
             .depth_min = depth_min,
             .depth_max = depth_max,
             .depth_visualization_mode = static_cast<std::uint32_t>(depth_visualization_mode),
+            .background_layer = output_slot == OutputSlot::ApertureBackground ? 1u : 0u,
             .color_exposure = uniforms.color_exposure,
             .color_tonemapping = uniforms.color_tonemapping,
             .splat_render_profile = uniforms.splat_render_profile,
@@ -6625,14 +6628,9 @@ namespace lfs::vis {
             .normal_camera = {uniforms.camera_width, uniforms.camera_height, uniforms.render_origin_x, uniforms.render_origin_y},
             .normal_projection = {uniforms.camera_model, 0u, 0u, 0u},
         };
-        vkCmdPushConstants(cmd,
-                           compose_->pipeline_layout,
-                           VK_SHADER_STAGE_COMPUTE_BIT,
-                           0,
-                           sizeof(push),
-                           &push);
-        const std::uint32_t group_x = _CEIL_DIV(uniforms.image_width, 16);
-        const std::uint32_t group_y = _CEIL_DIV(uniforms.image_height, 16);
+        vkCmdPushConstants(cmd, compose_->pipeline_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(push), &push);
+        const std::uint32_t group_x = _CEIL_DIV(push.width, 16);
+        const std::uint32_t group_y = _CEIL_DIV(push.height, 16);
         constexpr std::uint32_t group_z = 1;
         if (group_x == 0 || group_y == 0 ||
             group_x > compose_->max_group_count[0] ||
@@ -9504,7 +9502,12 @@ namespace lfs::vis {
             renderer_.setRevealEffect(request.reveal.has_value());
         // Capture forces the non-batched per-pixel rasterizer (full pixel_depth
         // coverage); the batched compose only writes a subset of pixels.
-        renderer_.setDepthCapture(depth_capture_mode_ || request.normal_view);
+        const bool peel = request.viewport_aperture_radius > 0.0f &&
+                          !synchronize_input_upload && !depth_capture_mode_ && !depth_capture_expected_ && !request.normal_view &&
+                          output_slot == OutputSlot::Main;
+        if (peel)
+            uniforms.aperture_pixels = uniforms.fy * request.viewport_aperture_radius;
+        renderer_.setDepthCapture(depth_capture_mode_ || request.normal_view || peel);
         // Median vs. expected (alpha-weighted, hole-free) depth is a per-render
         // uniform the selected rasterizer reads — no backend-specific pipeline. The
         // far plane doubles as the expected-mode flag and bounds out junk far splats.
@@ -9661,6 +9664,17 @@ namespace lfs::vis {
         }
         {
             LOG_TIMER("vksplat.render.ensureOutputImages");
+            {
+                constexpr auto slot = OutputSlot::ApertureBackground;
+                if (peel) {
+                    if (auto ok = ensureOutputImages(context, (size + 1) / 2, slot, ring_slot); !ok)
+                        return std::unexpected(legacyErrorString(ok.error()));
+                } else if (output_slot == OutputSlot::Main) {
+                    const auto index = outputSlotIndex(slot);
+                    if (ring_.slotAt(index, ring_.latestRingSlot(index)).image.view != VK_NULL_HANDLE)
+                        releaseOutputSlot(slot, true);
+                }
+            }
             if (auto ok = ensureOutputImages(context, size, output_slot, ring_slot); !ok) {
                 return std::unexpected(legacyErrorString(ok.error()));
             }
@@ -10016,6 +10030,12 @@ namespace lfs::vis {
                     request.depth_view_max,
                     request.depth_visualization_mode, request.normal_view,
                     stochastic_color);
+                if (compose_status && peel) {
+                    compose_status = composePixelState(context, renderer_.activeCommandBuffer(), uniforms,
+                                                       request.frame_view.background_color, OutputSlot::ApertureBackground,
+                                                       ring_slot, request.transparent_background, false, request.depth_view_min, request.depth_view_max,
+                                                       request.depth_visualization_mode, false, higs_active ? &buffers_.n_contributors.deviceBuffer : &buffers_.pixel_depth_weight.deviceBuffer);
+                }
             }
             // record/composePixelState timer scope ends here.
             // On try-block exit, `batch` submits and publishes its timeline signal before the
@@ -10094,6 +10114,13 @@ namespace lfs::vis {
         ring_.publishCompletion(ring_slot, completion_value);
         auto& output = ring_.slotAt(outputSlotIndex(output_slot), ring_slot);
         output.completion_value = completion_value;
+        {
+            constexpr auto slot = OutputSlot::ApertureBackground;
+            if (peel) {
+                ring_.slotAt(outputSlotIndex(slot), ring_slot).completion_value = completion_value;
+                ring_.markLatest(outputSlotIndex(slot), ring_slot);
+            }
+        }
         output.full_exact_depth = (request.depth_view || request.normal_view || request.require_exact_depth) &&
                                   request.exact_depth_sample_mask.empty();
         const std::uint64_t lod_page_generation =
@@ -10129,7 +10156,10 @@ namespace lfs::vis {
             gpu_lod_select_dispatch_active &&
             (!lod_stats || lod_stats->rendered_capacity != gpu_lod_select_capacity ||
              lod_feedback_changed);
+        const auto* background = peel ? &ring_.slotAt(outputSlotIndex(OutputSlot::ApertureBackground), ring_slot) : nullptr;
         return RenderResult{
+            .aperture_background = background ? background->image.view : VK_NULL_HANDLE,
+            .aperture_background_depth = background ? background->depth_image.view : VK_NULL_HANDLE,
             .image = output.image.image,
             .image_view = output.image.view,
             .image_layout = output.layout,

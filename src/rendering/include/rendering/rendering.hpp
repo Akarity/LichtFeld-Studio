@@ -289,6 +289,7 @@ namespace lfs::rendering {
         bool normal_view = false;
         // Occlusion consumers need per-pixel depth, not HiGS batch-leading depth.
         bool require_exact_depth = false;
+        float viewport_aperture_radius = 0.0f;
         // Optional row-major bitset of 4x4 pixel regions (rounded up at edges).
         // Empty requests exact depth everywhere.
         std::vector<uint32_t> exact_depth_sample_mask{};

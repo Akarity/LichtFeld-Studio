@@ -1777,7 +1777,9 @@ def release_viewport_focus_point() -> None:
     """
 
 def viewport_focus_distance() -> float | None:
-    """Get the viewport focus distance along the camera axis, in scene units."""
+    """
+    Get the manual or locked axial focus distance in scene units, or None during GPU autofocus.
+    """
 
 def viewport_focus_pick_pending() -> bool: ...
 

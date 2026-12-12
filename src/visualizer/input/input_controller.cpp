@@ -1023,7 +1023,7 @@ namespace lfs::vis {
             auto* rendering = services().renderingOrNull();
             auto* viewer = lfs::python::get_visualizer();
             if (!rendering || !rendering->apertureAvailable() ||
-                !rendering->getSettings().depth_of_field) {
+                !rendering->getSettings().depth_of_field || rendering->getSettings().autofocus) {
                 focus_pick_pending_ = false;
             } else {
                 focus_pick_consumed_press_ = true;

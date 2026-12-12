@@ -1,3 +1,7 @@
+#define LFS_APERTURE_LAYOUT_ONLY
+#include "../shader/src/slang/aperture_layer.inc"
+#undef LFS_APERTURE_LAYOUT_ONLY
+
 #include "gs_renderer.h"
 #include "shader_variants.hpp"
 
@@ -1684,8 +1688,10 @@ void VulkanGSRenderer::executeLegacyDepthWaves(
     auto& tile_ranges = resize_scratch(buffers.tile_ranges, alloc_tiles + 1u);
     auto& pixel_state = resize_scratch(buffers.pixel_state, 4u * alloc_pixels);
     auto& pixel_depth = resize_scratch(buffers.pixel_depth, alloc_pixels);
-    auto& pixel_depth_weight =
-        resize_scratch(buffers.pixel_depth_weight, alloc_pixels);
+    const size_t layer_pixels = size_t((uniforms.image_width + 1u) / 2u) * ((uniforms.image_height + 1u) / 2u);
+    const size_t layer_words = uniforms.aperture_pixels > 0.0f ? LFS_APERTURE_WORDS * layer_pixels : 0u;
+    const size_t auxiliary_words = std::max(alloc_pixels, (layer_words + 3u) & ~size_t{3});
+    auto& pixel_depth_weight = resize_scratch(buffers.pixel_depth_weight, auxiliary_words);
     auto& n_contributors = resize_scratch(buffers.n_contributors, alloc_pixels);
     if (raster_outline)
         executeOutlineTiles(uniforms, buffers);
@@ -3332,7 +3338,8 @@ void VulkanGSRenderer::executeMacroDepthWaves(
     auto& active_mask = resize_scratch(buffers.macro_active_mask, alloc_max_batches + replay_mask_words);
     auto& pixel_state = resize_scratch(buffers.pixel_state, 4u * alloc_pixels);
     auto& pixel_depth = resize_scratch(buffers.pixel_depth, alloc_pixels);
-    auto& n_contributors = resize_scratch(buffers.n_contributors, alloc_pixels);
+    const size_t layer_pixels = size_t((uniforms.image_width + 1u) / 2u) * ((uniforms.image_height + 1u) / 2u);
+    auto& n_contributors = resize_scratch(buffers.n_contributors, alloc_pixels + (uniforms.aperture_pixels > 0.0f ? LFS_APERTURE_WORDS * layer_pixels : 0u));
 
     const _VulkanBuffer* depth_sample_mask = &pixel_depth;
     if (!exact_depth_sample_mask.empty()) {

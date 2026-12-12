@@ -63,7 +63,7 @@ LOD_BUDGET_FALLBACK_MAX = 5_000_000
 LOD_BUDGET_HARD_MAX = 500_000_000
 
 BOOL_PROPS = [
-    "depth_of_field", "show_focus_point",
+    "depth_of_field", "autofocus", "show_focus_point",
     "selection_outline_holes",
     "show_coord_axes", "show_pivot", "show_grid", "show_camera_frustums", "hide_disabled_camera_frustums",
     "point_cloud_mode", "selection_outline", "desaturate_unselected", "desaturate_cropping", "hide_outside_depth_box",
@@ -74,7 +74,8 @@ BOOL_PROPS = [
 ]
 
 SLIDER_PROPS = [
-    "focus_distance", "aperture_radius", "focus_transition", "focus_falloff",
+    "focus_distance", "aperture_fstop",
+    "lens_scene_units_per_meter", "autofocus_settle_time",
     "stochastic_max_frames",
     "selection_outline_opacity", "selection_outline_width", "selection_outline_threshold",
     "axes_size", "grid_opacity", "collision_preview_opacity", "camera_frustum_scale", "voxel_size",
@@ -88,10 +89,10 @@ SLIDER_PROPS = [
 ]
 
 SCRUB_FIELD_DEFS = {
+    "autofocus_settle_time": ScrubFieldSpec(0.25, 6.0, 0.01, "%.2f"),
+    "lens_scene_units_per_meter": ScrubFieldSpec(0.001, 1000.0, 0.001, "%.3f", logarithmic=True),
+    "aperture_fstop": ScrubFieldSpec(0.0175, 128.0, 0.001, "%.3f", logarithmic=True),
     "focus_distance": ScrubFieldSpec(0.01, 100000.0, 0.01, "%.2f", logarithmic=True),
-    "aperture_radius": ScrubFieldSpec(0.0, 1.0, 0.001, "%.3f"),
-    "focus_transition": ScrubFieldSpec(0.0, 20.0, 0.05, "%.2f"),
-    "focus_falloff": ScrubFieldSpec(0.0, 100.0, 1.0, "%.0f"),
     "stochastic_max_frames": ScrubFieldSpec(1, 1024, 1, "%d", data_type=int),
     "selection_outline_opacity": ScrubFieldSpec(0, 1, 0.01, "%.2f"),
     "selection_outline_width": ScrubFieldSpec(1, 12, 0.01, "%.2f"),
@@ -203,9 +204,9 @@ LOCALE_KEY = {
     "stochastic_max_frames": "main_panel.stochastic_max_frames",
     "depth_of_field": "main_panel.depth_of_field",
     "focus_distance": "main_panel.focus_distance",
-    "aperture_radius": "main_panel.aperture_radius",
-    "focus_transition": "main_panel.focus_transition",
-    "focus_falloff": "main_panel.focus_falloff",
+    "aperture_fstop": "main_panel.aperture_fstop",
+    "lens_scene_units_per_meter": "main_panel.lens_scene_units_per_meter",
+    "autofocus_settle_time": "main_panel.autofocus_settle_time",
     "show_focus_point": "main_panel.show_focus_point",
     "mip_filter": "main_panel.mip_filter",
     "axes_size": "main_panel.axes_size",
@@ -697,7 +698,7 @@ class RenderingPanel(Panel):
             dirty = True
         focus_distance = (
             lf.viewport_focus_distance()
-            if aperture_available and s.depth_of_field and s.focus_point_locked
+            if aperture_available and s.depth_of_field and s.focus_point_locked and not s.autofocus
             else None
         )
         focus_display = f"{focus_distance:.2f}" if focus_distance is not None else ""

@@ -149,12 +149,25 @@ namespace lfs::vis {
         }
     } // namespace
 
+    namespace {
+        const lfs::training::Trainer* viewportAppearanceTrainer(SceneManager& scene_manager) {
+            const auto* manager = scene_manager.getTrainerManager();
+            const auto* trainer = manager ? manager->getTrainer() : nullptr;
+            return trainer && trainer->hasPPISP() ? trainer : nullptr;
+        }
+    } // namespace
+
+    bool viewportAppearanceCorrectionActive(SceneManager* scene_manager, const RenderSettings& settings) {
+        return scene_manager && settings.apply_appearance_correction && !normalViewEnabled(settings) &&
+               (viewportAppearanceTrainer(*scene_manager) || scene_manager->hasAppearanceModel());
+    }
+
     std::shared_ptr<lfs::core::Tensor> applyViewportAppearanceCorrection(
         std::shared_ptr<lfs::core::Tensor> image,
         SceneManager* const scene_manager,
         const RenderSettings& settings,
         const int camera_uid) {
-        if (!image || !scene_manager || !settings.apply_appearance_correction || normalViewEnabled(settings)) {
+        if (!image || !viewportAppearanceCorrectionActive(scene_manager, settings)) {
             return image;
         }
 
@@ -195,36 +208,30 @@ namespace lfs::vis {
             return restored.contiguous();
         };
 
-        if (const auto* tm = scene_manager->getTrainerManager()) {
-            if (const auto* trainer = tm->getTrainer(); trainer && trainer->hasPPISP()) {
-                lfs::training::PPISPViewportOverrides trainer_overrides{};
-                if (settings.ppisp_mode == RenderSettings::PPISPMode::MANUAL) {
-                    trainer_overrides.exposure_offset = settings.ppisp_overrides.exposure_offset;
-                    trainer_overrides.vignette_enabled = settings.ppisp_overrides.vignette_enabled;
-                    trainer_overrides.vignette_strength = settings.ppisp_overrides.vignette_strength;
-                    trainer_overrides.wb_temperature = settings.ppisp_overrides.wb_temperature;
-                    trainer_overrides.wb_tint = settings.ppisp_overrides.wb_tint;
-                    trainer_overrides.gamma_multiplier = settings.ppisp_overrides.gamma_multiplier;
-                }
-                const bool use_controller = (settings.ppisp_mode == RenderSettings::PPISPMode::AUTO);
-                try {
-                    auto ppisp_input = preparePpispInput(rgb_input);
-                    auto corrected = trainer->applyPPISPForViewport(
-                        ppisp_input, camera_uid, trainer_overrides, use_controller);
-                    corrected = restore_alpha(std::move(corrected));
-                    return std::make_shared<lfs::core::Tensor>(std::move(corrected));
-                } catch (const std::exception& e) {
-                    LOG_WARN("Viewport trainer PPISP correction failed: {}", e.what());
-                    return image;
-                } catch (...) {
-                    LOG_WARN("Viewport trainer PPISP correction failed");
-                    return image;
-                }
+        if (const auto* trainer = viewportAppearanceTrainer(*scene_manager)) {
+            lfs::training::PPISPViewportOverrides trainer_overrides{};
+            if (settings.ppisp_mode == RenderSettings::PPISPMode::MANUAL) {
+                trainer_overrides.exposure_offset = settings.ppisp_overrides.exposure_offset;
+                trainer_overrides.vignette_enabled = settings.ppisp_overrides.vignette_enabled;
+                trainer_overrides.vignette_strength = settings.ppisp_overrides.vignette_strength;
+                trainer_overrides.wb_temperature = settings.ppisp_overrides.wb_temperature;
+                trainer_overrides.wb_tint = settings.ppisp_overrides.wb_tint;
+                trainer_overrides.gamma_multiplier = settings.ppisp_overrides.gamma_multiplier;
             }
-        }
-
-        if (!scene_manager->hasAppearanceModel()) {
-            return image;
+            const bool use_controller = (settings.ppisp_mode == RenderSettings::PPISPMode::AUTO);
+            try {
+                auto ppisp_input = preparePpispInput(rgb_input);
+                auto corrected = trainer->applyPPISPForViewport(
+                    ppisp_input, camera_uid, trainer_overrides, use_controller);
+                corrected = restore_alpha(std::move(corrected));
+                return std::make_shared<lfs::core::Tensor>(std::move(corrected));
+            } catch (const std::exception& e) {
+                LOG_WARN("Viewport trainer PPISP correction failed: {}", e.what());
+                return image;
+            } catch (...) {
+                LOG_WARN("Viewport trainer PPISP correction failed");
+                return image;
+            }
         }
 
         const auto& overrides = (settings.ppisp_mode == RenderSettings::PPISPMode::MANUAL)

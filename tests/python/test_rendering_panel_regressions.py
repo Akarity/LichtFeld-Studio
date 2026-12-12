@@ -958,3 +958,21 @@ def test_collision_scrub_parse_errors_use_translated_validation_message(controls
     module.lf.ui.tr.side_effect = lambda key: "Valeur invalide" if key == "preferences.viewport_defaults_invalid" else key
     controls.scrubs._on_error("could not convert string to float")
     assert controls.values["error"] == "Valeur invalide"
+
+def test_depth_of_field_controls_share_one_conditional_accordion():
+    from pathlib import Path
+    from xml.etree import ElementTree as ET
+
+    root = Path(__file__).resolve().parents[2]
+    panel = ET.parse(root / "src/visualizer/gui/rmlui/resources/rendering.rml")
+    header = panel.find(".//*[@id='hdr-depth-of-field']")
+    content = panel.find(".//*[@id='sec-depth-of-field']")
+    assert header.attrib["data-if"] == content.attrib["data-if"] == (
+        "depth_of_field_available && depth_of_field"
+    )
+    assert panel.find(".//input[@data-checked='depth_of_field']") is not None
+    assert content.find(".//input[@data-checked='depth_of_field']") is None
+    for slider in ("aperture_fstop", "focus_distance", "autofocus_settle_time",
+                   "lens_scene_units_per_meter"):
+        assert content.find(f".//input[@data-value='{slider}']") is not None
+    assert content.find(".//*[@data-event-click=\"toggle_section('dof_advanced')\"]") is None

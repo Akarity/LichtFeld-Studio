@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include "aperture_layer.inc"
 #include "config.slang"
 
 #ifndef LFS_REVEAL
@@ -384,6 +385,11 @@ void main(
     float median_depth = FAR_DEPTH;
     float weighted_depth = 0.0f;
     float weighted_alpha = 0.0f;
+    const bool peel = uniforms.aperture_pixels > 0.0f && LFS_OUTLINE_ONLY == 0 && aperture_lane(pix_coord);
+    const uint2 layer_size = aperture_size(uint2(W, H));
+    const uint layer_count = layer_size.x * layer_size.y;
+    const uint layer_pixel = aperture_index(pix_coord, uint2(W,H));
+    ApertureLayer behind = empty_aperture_layer();
     int32_t local_n_contrib = 0;
 #if LFS_STOCHASTIC_RASTER
     uint selected_id = 0xffffffffu;
@@ -391,6 +397,8 @@ void main(
 #endif
     if (uniforms.depth_wave > 0u && is_inside) {
         curr_pixel_state = final_pixel_state[pix_id];
+        if (peel)
+            behind = load_aperture_layer(pixel_depth_weight, 0u, layer_count, layer_pixel);
         local_n_contrib = n_contributors[pix_id];
 #if LFS_STOCHASTIC_RASTER
         selected_id = asuint(local_n_contrib);
@@ -419,7 +427,8 @@ void main(
     float outline_selected_coverage = previous_outline_depths.w;
     outline_active = outline_active && outline_selected_coverage < overlay_params[OVERLAY_PARAM_MARKER_FLAGS].w;
 #endif
-    bool thread_active = LFS_OUTLINE_ONLY == 0 && is_inside && curr_pixel_state.a >= 0.0001f;
+    bool primary_active = LFS_OUTLINE_ONLY == 0 && is_inside && curr_pixel_state.a >= 0.0001f;
+    bool thread_active = primary_active || (peel && is_inside && behind.state.a >= 0.0001f);
 #if LFS_STOCHASTIC_RASTER
     // An opaque sample does not terminate the search: a nearer accepted splat
     // can occur later in this tile or in a subsequent unsorted wave.
@@ -562,7 +571,7 @@ void main(
           #endif
         ) {
             for (int j = 0; j < min(TILE_SIZE, splats_left_to_process); j++) {
-                if (thread_active)
+                if (thread_active && (!peel || primary_active))
                     local_n_contrib++;
 
                 // subtile culling
@@ -751,6 +760,23 @@ void main(
                     selected_id = splat_id;
                 }
 #else
+
+                if (peel) {
+#if LFS_3DGUT_RASTERIZE
+                    float3 lens_conic = inv_cov_vs_opacity[splat_id].xyz;
+#else
+                    float3 lens_conic = g.inv_cov_vs_opacity.xyz;
+#endif
+                    blend_aperture_layer(behind, gauss_rgba, splat_depth, uniforms.aperture_pixels, float(H), lens_conic);
+                }
+                if (peel && !primary_active) {
+                    if (behind.state.a >= 0.0001f) continue;
+                    thread_active = false;
+#if LFS_SELECTION_OUTLINE
+                    if (outline_active) continue;
+#endif
+                    break;
+                }
                 float4 new_pixel_state = update_pixel_state(curr_pixel_state, gauss_rgba);
                 if (uniforms.expected_far > 0.0f && splat_depth <= uniforms.expected_far) {
                     float depth_weight = gauss_rgba.a * curr_pixel_state.a;
@@ -763,6 +789,8 @@ void main(
                 if (new_pixel_state.a < 0.0001f) {
                     // This Splat never registred so we subtract it before we break.
                     local_n_contrib--;
+                    primary_active = false;
+                    if (peel && behind.state.a >= 0.0001f) continue;
                     thread_active = false;
                   #if LFS_SELECTION_OUTLINE
                     if (outline_active)
@@ -799,6 +827,8 @@ void main(
         n_contributors[pix_id] = local_n_contrib;
 #endif
         final_pixel_state[pix_id] = curr_pixel_state;
+        if (peel)
+            store_aperture_layer(pixel_depth_weight, 0u, layer_count, layer_pixel, behind);
         if (uniforms.expected_far > 0.0f) {
             // Keep the expected-depth numerator and denominator raw across
             // depth waves. A single post-loop finalize divides them once.

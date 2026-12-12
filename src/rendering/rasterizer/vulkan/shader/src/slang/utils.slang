@@ -1259,6 +1259,7 @@ struct Uniforms {
     uint stochastic_frame;
     uint stochastic_mode;
     uint stochastic_history_valid;
+    float aperture_pixels;
 }
 
 // mip_filter packs MIP filtering (bit 0), exact depth replay (bit 1),

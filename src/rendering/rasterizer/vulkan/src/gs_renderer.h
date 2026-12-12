@@ -129,8 +129,11 @@ PACK_STRUCT(struct VulkanGSRendererUniforms {
     uint32_t stochastic_frame;
     uint32_t stochastic_mode;
     uint32_t stochastic_history_valid;
+    float aperture_pixels;
+    uint32_t padding_after_aperture[3];
 });
-static_assert(sizeof(VulkanGSRendererUniforms) == 224);
+static_assert(sizeof(VulkanGSRendererUniforms) == 240);
+static_assert(offsetof(VulkanGSRendererUniforms, aperture_pixels) == 224);
 static_assert(offsetof(VulkanGSRendererUniforms, shN_address) % 8 == 0);
 static_assert(offsetof(VulkanGSRendererUniforms, dist_coeffs) % 16 == 0);
 

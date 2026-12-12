@@ -3,6 +3,9 @@
 #define LFS_COLOR_INLINE
 #define LFS_COLOR_VEC3 vec3
 #define LFS_COLOR_UINT uint
+#define LFS_APERTURE_LAYOUT_ONLY
+#include "../../../../rendering/rasterizer/vulkan/shader/src/slang/aperture_layer.inc"
+#undef LFS_APERTURE_LAYOUT_ONLY
 #define LFS_COLOR_MIX mix
 #include "../../../../rendering/rasterizer/vulkan/shader/src/slang/display_color.inc"
 
@@ -20,7 +23,7 @@ layout(push_constant) uniform PushConstants {
     float depth_min;
     float depth_max;
     uint depth_visualization_mode;
-    float pad2;
+    uint background_layer;
     float color_exposure;
     uint color_tonemapping;
     uint splat_render_profile;
@@ -139,6 +142,11 @@ vec3 normalColor(ivec2 pixel) {
     return clamp(n * 0.5 + 0.5, 0.0, 1.0);
 }
 
+float aperture_plane(uint plane, uint count, uint pixel) {
+    uint word = plane * count + pixel;
+    return pixel_state[word / 4u][word % 4u];
+}
+
 void main() {
     const uvec2 gid = gl_GlobalInvocationID.xy;
     if (gid.x >= pc.width || gid.y >= pc.height) {
@@ -147,7 +155,31 @@ void main() {
 
     const uint idx = gid.y * pc.width + gid.x;
     const vec4 state = pixel_state[idx];
-    const float depth = pixel_depth[idx];
+    if (pc.background_layer != 0u) {
+        uint count = pc.width * pc.height;
+        float inv_depth_sum = aperture_plane(LFS_APERTURE_BACK_INV, count, idx);
+        float through = aperture_plane(LFS_APERTURE_FRONT_T, count, idx);
+        float inv_front = aperture_plane(LFS_APERTURE_FRONT_INV, count, idx);
+        float coverage = clamp(1.0 - through, 0.0, 1.0);
+        // Store reciprocal-depth moments. Interpolating these together with
+        // coverage preserves a soft Gaussian edge at half resolution.
+        ivec2 pixel = ivec2(gid);
+        float back_coverage = 1.0 - state.a;
+        float back_inv = back_coverage > 0.0 ? inv_depth_sum / back_coverage : 0.0;
+        imageStore(out_depth, pixel, vec4(back_inv));
+        int stride = imageSize(out_depth).y / 3;
+        imageStore(out_depth, pixel + ivec2(0, stride), vec4(inv_front));
+        imageStore(out_depth, pixel + ivec2(0, 2 * stride), vec4(state.a));
+        bool transparent = pc.transparent_background != 0u;
+        vec3 back = transparent ? state.rgb / max(back_coverage, 1e-6)
+                                : state.rgb + state.a * pc.background.rgb;
+        back = max(back, vec3(0.0));
+        if (pc.splat_render_profile == 0u)
+            back = lfsDisplayTone(back, pc.color_tonemapping, pc.color_exposure);
+        imageStore(out_image, pixel, vec4(clamp(back, vec3(0.0), vec3(1.0)) * (transparent ? back_coverage : 1.0), coverage));
+        return;
+    }
+    float depth = pixel_depth[idx];
     imageStore(out_depth, ivec2(gid), vec4(depth, 0.0, 0.0, 0.0));
 
     const float transmittance = clamp(state.a, 0.0, 1.0);

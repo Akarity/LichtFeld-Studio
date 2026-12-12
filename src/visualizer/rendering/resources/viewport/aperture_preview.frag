@@ -15,98 +15,125 @@ vec4 sample_layer(vec2 pixel, int row, int scale, int x_origin) {
     return textureLod(layers, (block + 0.5) / vec2(textureSize(layers, 0)), 0.0);
 }
 
-vec4 layer(vec2 pixel, int row, float radius) {
-    float coarse_weight = smoothstep(10.0, 26.0, radius);
-    if (coarse_weight >= 1.0)
-        return sample_layer(pixel, row, 8, (pc.size.x + 1) / 2);
-    vec4 fine = sample_layer(pixel, row, 2, 0);
-    if (coarse_weight <= 0.0)
-        return fine;
-    return mix(fine, sample_layer(pixel, row, 8, (pc.size.x + 1) / 2), coarse_weight);
+vec4 smooth_layer(vec2 pixel, int row, int scale, int x0) {
+    vec2 grid = (pixel + 0.5) / float(scale) - 0.5;
+    vec2 f = fract(grid), t = 1.0 - f;
+    vec2 w0 = t*t*t / 6.0;
+    vec2 w1 = (4.0 - 6.0*f*f + 3.0*f*f*f) / 6.0;
+    vec2 w2 = (4.0 - 6.0*t*t + 3.0*t*t*t) / 6.0;
+    vec2 w3 = f*f*f / 6.0;
+    vec2 g = w0 + w1;
+    vec2 lo = (floor(grid) - 0.5 + w1/g) * float(scale) - 0.5;
+    vec2 hi = (floor(grid) + 1.5 + w3/(w2+w3)) * float(scale) - 0.5;
+    return mix(mix(sample_layer(hi, row, scale, x0), sample_layer(vec2(lo.x, hi.y), row, scale, x0), g.x),
+               mix(sample_layer(vec2(hi.x, lo.y), row, scale, x0), sample_layer(lo, row, scale, x0), g.x), g.y);
+}
+
+// Near and far footprints are smooth signals. Resolve their weighted bands
+// once per 2x2 block; pinhole detail and the final coverage stay full size.
+vec4 gather_layer(vec2 p, bool near_field, float focus) {
+    vec4 sum = vec4(0.0);
+    float limit = near_field ? radius_limit() : preview_radius(pc.aperture_pixels * focus);
+    int row = near_field ? 0 : 1;
+    int end = 0;
+    for (int band = 0; band < band_count; ++band)
+        end += band_width(band);
+    int x0 = end;
+    // On the near side the largest circles are closest to the lens. Resolve
+    // them first, so a nearly sharp surface cannot cover a blurred silhouette.
+    for (int band = band_count - 1; band >= 0; --band) {
+        int scale = band_scale(band);
+        x0 -= band_width(band);
+        if (band_start(band) >= limit)
+            continue;
+        vec4 layer = vec4(0.0);
+        if (band == band_count - 1) {
+            for (int i = 0; i < 4; ++i) {
+                vec2 offset = (vec2(i & 1, i >> 1) - 0.5) * float(scale);
+                layer += 0.25 * smooth_layer(p + offset, row, scale, x0);
+            }
+        } else {
+            layer = smooth_layer(p, row, scale, x0);
+        }
+        if (near_field)
+            layer *= min(1.0, max(1.0 - sum.a, 0.0) / max(layer.a, 1e-6));
+        sum += layer;
+    }
+    if (near_field) return sum;
+    x0 = end;
+    vec4 sharp_fill = smooth_layer(p, 0, fill_scale(), x0);
+    vec3 fill = smooth_layer(p, 1, fill_scale(), x0).rgb;
+    vec4 behind = sum + sharp_fill;
+    vec3 recovered = mix(fill, behind.rgb / max(behind.a, 1e-5), smoothstep(0.0, 0.1, behind.a));
+    vec3 far_color = sum.rgb / max(sum.a, 1e-5);
+    float small_coverage = smooth_layer(p, 0, band_scale(0), 0).a;
+    return vec4(mix(recovered, far_color, smoothstep(0.0, 0.1, sum.a)), small_coverage);
+}
+
+// Resolve small circles directly on the full-resolution image. A wide fill
+// texel can span both sides of the bicycle frame even at subpixel defocus.
+// Bilinear sampling adds variance of its own: solve for the offset that
+// gives the separable three-tap kernel the second moment of a disk.
+vec3 small_circle_color(ivec2 pixel, float radius) {
+    float moment = 0.5 * radius * radius;
+    float cell = floor(sqrt(moment));
+    float offset = cell + (moment - cell * cell) / (2.0 * cell + 1.0);
+    vec2 extent = vec2(textureSize(sceneTexture, 0));
+    vec2 center = vec2(pixel) + 0.5;
+    vec3 sum = vec3(0.0);
+    for (int y = -1; y <= 1; ++y) {
+        for (int x = -1; x <= 1; ++x) {
+            float weight = (x == 0 ? 0.5 : 0.25) * (y == 0 ? 0.5 : 0.25);
+            vec2 q = clamp(center + offset * vec2(x, y), vec2(0.5), vec2(pc.size) - 0.5);
+            sum += weight * textureLod(sceneTexture, q / extent, 0.0).rgb;
+        }
+    }
+    return sum;
 }
 
 void main() {
     ivec2 pixel = ivec2(gl_FragCoord.xy);
-    vec3 center = texelFetch(sceneTexture, pixel, 0).rgb;
-    float coc = circle(pixel);
-    float radius = abs(coc);
-
-    const vec2 taps[12] = vec2[](
-        vec2(.23, .0), vec2(-.29, .26), vec2(.04,-.48), vec2(.35,.46),
-        vec2(-.65,-.12), vec2(.62,-.39), vec2(-.2,.75), vec2(-.39,-.72),
-        vec2(.85,.31), vec2(-.89,.36), vec2(.40,-.88), vec2(.29,.96));
-
-    vec3 blur = center;
-    if (radius > 0.5) {
-        float center_weight = 1.0 - smoothstep(1.0, 4.0, radius);
-        float weights = center_weight;
-        float kernel_weight = center_weight;
-        vec3 sum = center * center_weight;
-        vec3 background_sum = vec3(0.0);
-        float background_weight = 0.0;
-        for (int i = 0; i < 12; ++i) {
-            vec2 offset = taps[i] * radius;
-            vec2 neighbor = vec2(pixel) + offset;
-            float weight = 1.0 - dot(taps[i], taps[i]) * 0.5;
-            int row = coc > 0.0 ? 1 : 0;
-            vec4 value = layer(neighbor, row, radius);
-            float blend_weight = weight;
-            if (coc > 0.0 && value.a > 1e-5) {
-                vec4 metadata = layer(neighbor, row + 2, radius);
-                float source_radius = metadata.r / max(metadata.a, 1e-5);
-                // A far sample should only contribute inside its own footprint.
-                float feather = max(1.0, source_radius * 0.3);
-                blend_weight *= smoothstep(-0.5, feather, source_radius - length(offset));
-            }
-            sum += blend_weight * value.rgb;
-            weights += blend_weight * value.a;
-            kernel_weight += weight;
-
-            // Estimate the newly exposed background at a defocused silhouette
-            // from visible samples across the edge, including sharp surfaces.
-            if (coc < 0.0 && value.a < 1.0) {
-                ivec2 sample_pixel = clamp(ivec2(round(neighbor)), ivec2(0), pc.size - 1);
-                float behind = smoothstep(0.5, 2.0, circle(sample_pixel) - coc);
-                float sample_weight = weight * (1.0 - value.a) * behind;
-                background_sum += texelFetch(sceneTexture, sample_pixel, 0).rgb * sample_weight;
-                background_weight += sample_weight;
-            }
-        }
-        vec3 filtered = weights > 0.0 ? sum / weights : center;
-        if (background_weight > 0.0) {
-            float coverage = clamp(weights / kernel_weight, 0.0, 1.0);
-            // Fade in the estimate as support grows so a single crossing tap
-            // cannot abruptly replace the background during camera movement.
-            float exposed = (1.0 - coverage) * smoothstep(0.0, 1.0, background_weight);
-            filtered = mix(filtered, background_sum / background_weight, exposed);
-        }
-        blur = mix(center, filtered, smoothstep(0.5, 2.0, radius));
-    }
-
-    // Sample foreground coverage even on sharp/background pixels. The search
-    // extent comes from the lens and is independent of the receiving pixel.
-    float foreground_extent = preview_radius(pc.aperture_pixels * pc.depth_coefficients.x);
-    if (foreground_extent <= 0.5) {
-        FragColor = vec4(blur, 1.0);
+    ivec2 half_size = (pc.size + 1) / 2;
+    float focus = lens_focus();
+    if (pc.gather_pass != 0) {
+        bool near_field = pixel.y < half_size.y;
+        pixel.y %= half_size.y;
+        FragColor = gather_layer(min(vec2(pc.size - 1), vec2(pixel * 2) + 0.5), near_field, focus);
         return;
     }
-    vec3 near_sum = vec3(0.0);
-    float near_weight = 0.0;
-    for (int i = 0; i < 12; ++i) {
-        float search_extent = i < 4 ? min(foreground_extent, 8.0) : foreground_extent;
-        vec2 offset = taps[i] * search_extent;
-        vec4 value = layer(vec2(pixel) + offset, 0, search_extent);
-        if (value.a <= 1e-5)
-            continue;
-        vec4 metadata = layer(vec2(pixel) + offset, 2, search_extent);
-        float reach = metadata.r / max(metadata.a, 1e-5);
-        // Soften the sample footprint over a fraction of the source radius.
-        float weight = smoothstep(0.0, max(2.0, reach * 0.35), reach - length(offset));
-        weight *= smoothstep(0.0, max(1.0, reach * 0.25), coc + reach);
-        near_sum += value.rgb * weight;
-        near_weight += value.a * weight;
+    vec2 grid = clamp((vec2(pixel) + 0.5) * 0.5, vec2(0.5), vec2(half_size) - 0.5);
+    vec2 extent = vec2(textureSize(layers, 0));
+    vec4 near_color = textureLod(layers, grid / extent, 0.0);
+    vec4 background = textureLod(layers, (grid + vec2(0, half_size.y)) / extent, 0.0);
+    vec3 base = background.rgb;
+    // Filter coverage together with premultiplied color. Subtracting the
+    // smallest band's support gives a lower bound on wider foreground cover.
+    float alpha = clamp(near_color.a, 0.0, 1.0);
+    float wide = max(alpha - background.a, 0.0);
+    LensSample ray = lens_sample(pixel, focus);
+    float d0 = defocused(abs(ray.front_circle));
+    float d1 = defocused(abs(ray.back_circle));
+    float revealed = pc.splat_size.x > 0 && ray.front_circle < 0.0 ? ray.front.a * d0 : 0.0;
+    vec4 back = ray.back + ray.revealed * revealed;
+    vec4 sharp = ray.front * (1.0 - d0) + back * (1.0 - d1);
+    float visible = 1.0 - alpha;
+    float restore = min(visible, sharp.a);
+    vec3 color = near_color.rgb + base * (visible - restore) + sharp.rgb * (restore / max(sharp.a, 1e-6));
+    float r0 = abs(ray.front_circle), r1 = abs(ray.back_circle);
+    float radius = mix(r1, r0, ray.front.a);
+    float local = 1.0 - smoothstep(1.0, band_radius(0) * 1.5, radius);
+    if (local > 0.0) {
+        vec3 surface = radius < 0.125 ? scene_color(pixel) : small_circle_color(pixel, radius);
+        float own = (ray.front_circle < 0.0 ? ray.front.a * d0 : 0.0)
+                  + (ray.back_circle < 0.0 ? ray.back.a * d1 : 0.0);
+        float own_wide = (ray.front_circle < 0.0 ? ray.front.a * (d0 - band_weight(r0, 0)) : 0.0)
+                       + (ray.back_circle < 0.0 ? ray.back.a * (d1 - band_weight(r1, 0)) : 0.0);
+        float incoming = max(max(alpha - own, wide - own_wide), 0.0);
+        // A foreground footprint replaces its share of the local image once.
+        // Mixing the recovered background here as well reveals it a second
+        // time and can drag a dark band across a continuous surface on a pull.
+        surface = mix(surface, near_color.rgb / max(alpha, 1e-5), incoming);
+        color = mix(color, surface, local);
     }
-    if (near_weight > 0.0)
-        blur = mix(blur, near_sum / near_weight, clamp(near_weight / 8.0, 0.0, 1.0));
-    FragColor = vec4(blur, 1.0);
+    FragColor = vec4(color, 1.0);
 }

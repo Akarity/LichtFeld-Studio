@@ -22,10 +22,13 @@ namespace lfs::vis {
         p.focus_distance = s.focus_distance;
         p.focus_transition = s.focus_transition;
         p.focus_falloff = s.focus_falloff;
+        p.autofocus = s.autofocus;
+        p.autofocus_settle_time = s.autofocus_settle_time;
         p.show_focus_point = s.show_focus_point;
         p.focus_point_locked = s.focus_point_locked;
         p.focus_point = detail::to_array(s.focus_point);
         p.aperture_radius = s.aperture_radius;
+        p.lens_scene_units_per_meter = s.lens_scene_units_per_meter;
         p.scaling_modifier = s.scaling_modifier;
         p.antialiasing = s.antialiasing;
         p.mip_filter = s.mip_filter;
@@ -134,9 +137,12 @@ namespace lfs::vis {
         s.focus_distance = p.focus_distance;
         s.focus_transition = p.focus_transition;
         s.focus_falloff = p.focus_falloff;
+        s.autofocus = p.autofocus;
+        s.autofocus_settle_time = p.autofocus_settle_time;
         s.show_focus_point = p.show_focus_point;
         // Focus selection belongs to the viewport picker and release operation.
         s.aperture_radius = p.aperture_radius;
+        s.lens_scene_units_per_meter = p.lens_scene_units_per_meter;
         s.scaling_modifier = p.scaling_modifier;
         s.antialiasing = p.antialiasing;
         s.mip_filter = p.mip_filter;

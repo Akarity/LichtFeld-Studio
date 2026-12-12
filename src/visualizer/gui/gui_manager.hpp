@@ -521,6 +521,9 @@ namespace lfs::vis {
             // RmlUI integration
             RmlUIManager rmlui_manager_;
             std::unique_ptr<lfs::vis::VulkanViewportPass> vulkan_viewport_pass_;
+            std::optional<std::uint64_t> autofocus_projection_generation_;
+            float autofocus_settle_time_ = 0.0f;
+            std::chrono::steady_clock::time_point autofocus_settle_until_{};
             bool vulkan_gui_ = false;
             SDL_Cursor* pipette_cursor_ = nullptr;
             SDL_Cursor* selection_add_cursor_ = nullptr;

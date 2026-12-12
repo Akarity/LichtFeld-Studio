@@ -20,6 +20,7 @@
 #include "window/vulkan_result.hpp"
 
 #include "rendering/render_constants.hpp"
+#include "viewport/aperture_focus.frag.spv.h"
 #include "viewport/aperture_prefilter.frag.spv.h"
 #include "viewport/aperture_present.frag.spv.h"
 #include "viewport/aperture_preview.frag.spv.h"
@@ -41,6 +42,7 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cmath>
 #include <cstring>
 #include <functional>
@@ -268,12 +270,15 @@ namespace lfs::vis {
 
         VkPipelineLayout scene_pipeline_layout = VK_NULL_HANDLE;
         VkPipeline scene_pipeline = VK_NULL_HANDLE;
+        VkPipeline autofocus_pipeline = VK_NULL_HANDLE;
+        VkPipelineLayout autofocus_layout = VK_NULL_HANDLE;
         VkPipeline aperture_present_pipeline = VK_NULL_HANDLE;
         VkPipelineLayout aperture_present_layout = VK_NULL_HANDLE;
         VkPipeline aperture_prefilter_pipeline = VK_NULL_HANDLE;
         VkPipelineLayout aperture_prefilter_layout = VK_NULL_HANDLE;
         VkPipeline aperture_preview_pipeline = VK_NULL_HANDLE;
         VkPipelineLayout aperture_preview_layout = VK_NULL_HANDLE;
+        VkDescriptorSetLayout aperture_depth_layout = VK_NULL_HANDLE;
         std::vector<VkDescriptorSet> aperture_depth_sets;
         struct AperturePreviewPush {
             glm::ivec2 origin;
@@ -284,9 +289,15 @@ namespace lfs::vis {
             float focus_range;
             float falloff;
             int layer_stride;
+            int autofocus;
+            float focus_step;
+            alignas(8) glm::ivec2 splat_size;
+            int gather_pass = 0;
+            int compare_mesh_depth = 0;
+            int has_environment = 0;
         };
         struct AperturePush {
-            glm::ivec2 origin{0, 0};
+            glm::ivec2 origin;
         };
         struct ApertureImage {
             VkImage image = VK_NULL_HANDLE;
@@ -295,9 +306,15 @@ namespace lfs::vis {
             VkDescriptorSet set = VK_NULL_HANDLE;
             VkImageLayout layout = VK_IMAGE_LAYOUT_UNDEFINED;
         };
+        std::array<ApertureImage, 2> focus_history{};
+        int focus_index = -1;
+        std::chrono::steady_clock::time_point focus_time{};
         ApertureImage aperture_source;
+        ApertureImage aperture_environment;
+        bool aperture_environment_ready = false;
         ApertureImage aperture_preview;
         ApertureImage aperture_layers;
+        ApertureImage aperture_gather;
         VkDescriptorPool aperture_pool = VK_NULL_HANDLE;
         VkExtent2D aperture_extent{};
         std::uint64_t aperture_last_use = 0;
@@ -582,7 +599,7 @@ namespace lfs::vis {
                 },
                 [this](const ViewportRecordContext& c, const VulkanViewportPassParams& p) {
                     const auto& frame = resourcesForFrame(p.frame_slot);
-                    // depth_params = 0 â†’ UI text/icons always render in front of the scene.
+                    // UI text and icons always draw in front when depth_params is zero.
                     recordTexturedOverlayPass(c, p, p.ui_textured_overlays, frame.ui_textured_overlay,
                                               glm::vec4(0.0f));
                 });
@@ -1449,7 +1466,8 @@ namespace lfs::vis {
                                           VkDescriptorSetLayout extra_descriptor_layout = VK_NULL_HANDLE,
                                           bool depth_test = false,
                                           VkFormat color_override = VK_FORMAT_UNDEFINED,
-                                          VkDescriptorSetLayout third_descriptor_layout = VK_NULL_HANDLE) {
+                                          VkDescriptorSetLayout third_descriptor_layout = VK_NULL_HANDLE,
+                                          VkDescriptorSetLayout fourth_descriptor_layout = VK_NULL_HANDLE) {
             if (push_constant) {
                 VkPhysicalDeviceProperties properties{};
                 vkGetPhysicalDeviceProperties(context->physicalDevice(), &properties);
@@ -1615,9 +1633,9 @@ namespace lfs::vis {
 
             VkPipelineLayoutCreateInfo layout_info{};
             layout_info.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
-            const std::array set_layouts{descriptor_layout, extra_descriptor_layout, third_descriptor_layout};
+            const std::array set_layouts{descriptor_layout, extra_descriptor_layout, third_descriptor_layout, fourth_descriptor_layout};
             if (descriptor_layout != VK_NULL_HANDLE && extra_descriptor_layout != VK_NULL_HANDLE) {
-                layout_info.setLayoutCount = third_descriptor_layout != VK_NULL_HANDLE ? 3 : 2;
+                layout_info.setLayoutCount = fourth_descriptor_layout ? 4 : (third_descriptor_layout ? 3 : 2);
                 layout_info.pSetLayouts = set_layouts.data();
             } else if (descriptor_layout != VK_NULL_HANDLE) {
                 layout_info.setLayoutCount = 1;
@@ -2263,15 +2281,19 @@ namespace lfs::vis {
         static constexpr auto kApertureFormat = VK_FORMAT_R16G16B16A16_SFLOAT;
 
         static VkExtent2D apertureLayerExtent(const VkExtent2D extent) {
-            return {(extent.width + 1) / 2 + (extent.width + 7) / 8,
-                    ((extent.height + 1) / 2) * 4};
+            // Six color/coverage bands, followed by one background-fill band.
+            uint32_t width = (extent.width + 7) / 8;
+            for (const uint32_t scale : {2u, 4u, 8u, 16u, 32u, 64u})
+                width += (extent.width + scale - 1) / scale;
+            return {width, ((extent.height + 1) / 2) * 2};
         }
 
         void destroyApertureImages() {
             if (aperture_pool != VK_NULL_HANDLE) {
                 vkDestroyDescriptorPool(device, std::exchange(aperture_pool, VK_NULL_HANDLE), nullptr);
             }
-            for (auto* image : {&aperture_source, &aperture_preview, &aperture_layers}) {
+            focus_index = -1;
+            for (auto* image : {&aperture_source, &aperture_environment, &aperture_preview, &aperture_layers, &aperture_gather, &focus_history[0], &focus_history[1]}) {
                 if (image->view != VK_NULL_HANDLE)
                     vkDestroyImageView(device, image->view, nullptr);
                 if (image->image != VK_NULL_HANDLE)
@@ -2309,7 +2331,8 @@ namespace lfs::vis {
             sets.pSetLayouts = &scene_descriptor_layout;
             if (vkAllocateDescriptorSets(device, &sets, &image.set) != VK_SUCCESS)
                 return false;
-            const VkDescriptorImageInfo binding{scene_sampler, image.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+            const VkSampler sampler = format == VK_FORMAT_R32G32B32A32_SFLOAT ? shape_overlay_depth_sampler : scene_sampler;
+            const VkDescriptorImageInfo binding{sampler, image.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
             VkWriteDescriptorSet write{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
             write.dstSet = image.set;
             write.descriptorCount = 1;
@@ -2349,37 +2372,60 @@ namespace lfs::vis {
                                     aperture_present_layout, aperture_present_pipeline))
                     return false;
             }
+            if (aperture_depth_layout == VK_NULL_HANDLE) {
+                std::array<VkDescriptorSetLayoutBinding, 5> bindings{};
+                for (uint32_t i = 0; i < bindings.size(); ++i) {
+                    bindings[i].binding = i;
+                    bindings[i].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+                    bindings[i].descriptorCount = 1;
+                    bindings[i].stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
+                }
+                VkDescriptorSetLayoutCreateInfo info{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
+                info.bindingCount = static_cast<uint32_t>(bindings.size());
+                info.pBindings = bindings.data();
+                if (vkCreateDescriptorSetLayout(device, &info, nullptr, &aperture_depth_layout) != VK_SUCCESS)
+                    return false;
+            }
             const VkPushConstantRange preview_push{VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(AperturePreviewPush)};
+            if (!autofocus_pipeline &&
+                !createPipeline(kScreenQuadVertSpv, viewport_shaders::kApertureFocusFragSpv, "aperture_focus",
+                                scene_descriptor_layout, &preview_push, false, PipelineVertexLayout::ScreenQuad,
+                                autofocus_layout, autofocus_pipeline, aperture_depth_layout, false, VK_FORMAT_R32G32B32A32_SFLOAT))
+                return false;
             if (aperture_prefilter_pipeline == VK_NULL_HANDLE) {
                 if (!createPipeline(kScreenQuadVertSpv, kAperturePrefilterFragSpv, "aperture_prefilter",
                                     scene_descriptor_layout, &preview_push, false, PipelineVertexLayout::ScreenQuad,
-                                    aperture_prefilter_layout, aperture_prefilter_pipeline, scene_descriptor_layout,
-                                    false, kApertureFormat))
+                                    aperture_prefilter_layout, aperture_prefilter_pipeline, aperture_depth_layout,
+                                    false, kApertureFormat, scene_descriptor_layout, scene_descriptor_layout))
                     return false;
             }
             if (aperture_preview_pipeline == VK_NULL_HANDLE) {
                 if (!createPipeline(kScreenQuadVertSpv, kAperturePreviewFragSpv, "aperture_preview",
                                     scene_descriptor_layout, &preview_push, false, PipelineVertexLayout::ScreenQuad,
-                                    aperture_preview_layout, aperture_preview_pipeline, scene_descriptor_layout,
-                                    false, kApertureFormat, scene_descriptor_layout))
+                                    aperture_preview_layout, aperture_preview_pipeline, aperture_depth_layout,
+                                    false, kApertureFormat, scene_descriptor_layout, scene_descriptor_layout))
                     return false;
             }
             const auto layer_extent = apertureLayerExtent(extent);
-            const auto num_sets = static_cast<std::uint32_t>(3 + frame_resources.size());
-            const VkDescriptorPoolSize size{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, num_sets};
+            const auto num_sets = static_cast<std::uint32_t>(7 + frame_resources.size());
+            const VkDescriptorPoolSize size{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, num_sets + 4u * static_cast<uint32_t>(frame_resources.size())};
             VkDescriptorPoolCreateInfo pool{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
             pool.maxSets = num_sets;
             pool.poolSizeCount = 1;
             pool.pPoolSizes = &size;
             if (vkCreateDescriptorPool(device, &pool, nullptr, &aperture_pool) != VK_SUCCESS ||
                 !createApertureImage(aperture_source, color_format, extent, VK_IMAGE_USAGE_TRANSFER_DST_BIT) ||
+                !createApertureImage(aperture_environment, color_format, extent, VK_IMAGE_USAGE_TRANSFER_DST_BIT) ||
                 !createApertureImage(aperture_preview, kApertureFormat, extent, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) ||
+                !createApertureImage(focus_history[0], VK_FORMAT_R32G32B32A32_SFLOAT, {1, 1}, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) ||
+                !createApertureImage(focus_history[1], VK_FORMAT_R32G32B32A32_SFLOAT, {1, 1}, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) ||
+                !createApertureImage(aperture_gather, kApertureFormat, {(extent.width + 1u) / 2u, layer_extent.height}, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) ||
                 !createApertureImage(aperture_layers, kApertureFormat, layer_extent, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT)) {
                 destroyApertureImages();
                 return false;
             }
             aperture_depth_sets.resize(frame_resources.size());
-            const std::vector<VkDescriptorSetLayout> layouts(frame_resources.size(), scene_descriptor_layout);
+            const std::vector<VkDescriptorSetLayout> layouts(frame_resources.size(), aperture_depth_layout);
             VkDescriptorSetAllocateInfo alloc{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
             alloc.descriptorPool = aperture_pool;
             alloc.descriptorSetCount = static_cast<std::uint32_t>(layouts.size());
@@ -2403,6 +2449,8 @@ namespace lfs::vis {
                 (params.mesh_items.empty() && !depth_blit_pass.hasDepth(params.frame_slot)) ||
                 !prepareAperture(frame.extent))
                 return;
+            if (params.environment.enabled && params.aperture_background && !aperture_environment_ready)
+                return;
             const auto cmd = frame.command_buffer;
             auto& target = aperture_preview;
             if (!context->copyActiveSceneColor(frame, region, aperture_source.image, aperture_source.layout))
@@ -2414,28 +2462,47 @@ namespace lfs::vis {
             aperture_source.layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
             context->transitionActiveSceneDepth(frame, true);
             const auto depth_set = aperture_depth_sets[params.frame_slot];
-            const VkDescriptorImageInfo binding{shape_overlay_depth_sampler, frame.sampled_depth_view,
-                                                VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL};
-            VkWriteDescriptorSet write{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
-            write.dstSet = depth_set;
-            write.descriptorCount = 1;
-            write.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-            write.pImageInfo = &binding;
-            vkUpdateDescriptorSets(device, 1, &write, 0, nullptr);
-
+            const bool layered = params.aperture_depth_ready && params.aperture_background &&
+                                 params.aperture_background_depth &&
+                                 !params.depth_blit.flip_y;
+            const auto splat_depth = depth_blit_pass.depthView(params.frame_slot);
+            const bool compare_mesh_depth = layered && !params.mesh_items.empty() && splat_depth;
+            const std::array<VkDescriptorImageInfo, 5> bindings{{
+                {shape_overlay_depth_sampler, frame.sampled_depth_view, VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL},
+                {scene_sampler, layered ? params.aperture_background : aperture_source.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
+                {shape_overlay_depth_sampler, layered ? params.aperture_background_depth : aperture_source.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
+                {shape_overlay_depth_sampler, compare_mesh_depth ? splat_depth : aperture_source.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
+                {scene_sampler, aperture_environment_ready ? aperture_environment.view : aperture_source.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
+            }};
+            std::array<VkWriteDescriptorSet, 5> writes{};
+            for (uint32_t i = 0; i < writes.size(); ++i) {
+                writes[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+                writes[i].dstSet = depth_set;
+                writes[i].dstBinding = i;
+                writes[i].descriptorCount = 1;
+                writes[i].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+                writes[i].pImageInfo = &bindings[i];
+            }
+            vkUpdateDescriptorSets(device, static_cast<uint32_t>(writes.size()), writes.data(), 0, nullptr);
             const auto [fx, fy] = lfs::rendering::computePixelFocalLengths(
                 glm::ivec2(rect.width, rect.height), params.aperture_focal_length);
             const auto layer_height = (rect.height + 1) / 2;
-            const AperturePreviewPush preview_push{
+            AperturePreviewPush preview_push{
                 {rect.x, rect.y},
                 glm::ivec2(rect.width, rect.height),
                 {1.0f / near_plane, 1.0f / far_plane - 1.0f / near_plane},
                 1.0f / params.aperture_focus_distance,
                 params.aperture_radius * fy,
                 params.aperture_focus_transition,
-                2.0f * params.aperture_focus_falloff,
-                static_cast<int>(layer_height)};
-            const VkDescriptorSet sets[] = {aperture_source.set, depth_set, aperture_layers.set};
+                params.aperture_focus_falloff,
+                static_cast<int>(layer_height),
+                static_cast<int>(params.autofocus),
+                -1.0f,
+                layered ? params.aperture_splat_size : glm::ivec2(0),
+                0,
+                static_cast<int>(compare_mesh_depth),
+                static_cast<int>(aperture_environment_ready)};
+            VkDescriptorSet sets[] = {aperture_source.set, depth_set, aperture_source.set, aperture_source.set};
             bindQuad(cmd);
             const auto draw_filter = [&](ApertureImage& output, const VkExtent2D extent,
                                          const VkPipeline pipeline, const VkPipelineLayout layout,
@@ -2470,9 +2537,35 @@ namespace lfs::vis {
                                  VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_READ_BIT);
                 output.layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
             };
-            draw_filter(aperture_layers, apertureLayerExtent(region.extent),
-                        aperture_prefilter_pipeline, aperture_prefilter_layout, 2);
-            draw_filter(target, region.extent, aperture_preview_pipeline, aperture_preview_layout, 3);
+            const bool filter_scene = params.aperture_radius > 0.0f;
+            if (filter_scene && params.autofocus) {
+                const auto now = std::chrono::steady_clock::now();
+                const int next = focus_index == 0 ? 1 : 0;
+                if (focus_index >= 0) {
+                    const float dt = std::chrono::duration<float>(now - focus_time).count();
+                    preview_push.focus_step = dt * VulkanViewportPassParams::autofocus_settle_constants / params.autofocus_settle_time;
+                    sets[0] = focus_history[focus_index].set;
+                }
+                draw_filter(focus_history[next], {1, 1}, autofocus_pipeline, autofocus_layout, 2);
+                focus_index = next;
+                focus_time = now;
+                sets[0] = aperture_source.set;
+                sets[3] = focus_history[next].set;
+            } else {
+                focus_index = -1;
+            }
+            if (filter_scene) {
+                draw_filter(aperture_layers, apertureLayerExtent(region.extent),
+                            aperture_prefilter_pipeline, aperture_prefilter_layout, 4);
+                sets[2] = aperture_layers.set;
+                preview_push.gather_pass = 1;
+                draw_filter(aperture_gather, {(rect.width + 1u) / 2u, layer_height * 2u},
+                            aperture_preview_pipeline, aperture_preview_layout, 4);
+                preview_push.gather_pass = 0;
+                sets[2] = aperture_gather.set;
+            }
+            if (filter_scene)
+                draw_filter(target, region.extent, aperture_preview_pipeline, aperture_preview_layout, 4);
             context->transitionActiveSceneDepth(frame, false);
             aperture_last_use = context->lastFrameSubmitSerial() + 1;
             if (!context->restartActiveRendering(cmd, frame))
@@ -2481,7 +2574,8 @@ namespace lfs::vis {
             bindQuad(cmd);
             vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, aperture_present_pipeline);
             vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, aperture_present_layout,
-                                    0, 1, &target.set, 0, nullptr);
+                                    0, 1, filter_scene ? &target.set : &aperture_source.set,
+                                    0, nullptr);
             const AperturePush push{{rect.x, rect.y}};
             vkCmdPushConstants(cmd, aperture_present_layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(push), &push);
             vkCmdDraw(cmd, 6, 1, 0, 0);
@@ -2715,6 +2809,23 @@ namespace lfs::vis {
                                                    static_cast<std::uint32_t>(rect.height)}},
                                     params.environment,
                                     params.frame_slot);
+
+            if (!params.aperture_enabled || !params.aperture_frame || !params.aperture_background)
+                return;
+            const auto& frame = *params.aperture_frame;
+            if (!prepareAperture(frame.extent))
+                return;
+            auto& image = aperture_environment;
+            const VkRect2D region{{rect.x, rect.y}, {rect.width, rect.height}};
+            if (!context->copyActiveSceneColor(frame, region, image.image, image.layout))
+                return;
+            cmdImageBarrier2(command_buffer, image.image, VK_IMAGE_ASPECT_COLOR_BIT,
+                             VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                             VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                             VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_READ_BIT);
+            image.layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+            aperture_last_use = context->lastFrameSubmitSerial() + 1;
+            aperture_environment_ready = context->restartActiveRendering(command_buffer, frame);
         }
 
         void recordScenePass(VkCommandBuffer command_buffer, const FramebufferRect& rect,
@@ -3195,7 +3306,7 @@ namespace lfs::vis {
         void recordUiShapePass(const ViewportRecordContext& ctx,
                                const VulkanViewportPassParams& params) {
             auto& frame = resourcesForFrame(params.frame_slot);
-            // depth_available = 0 â†’ UI shapes (gizmos, pivot) always render in front.
+            // UI shapes always draw in front when depth_available is zero.
             const ShapeOverlayPush ui_shape_overlay_push{.viewport_rect = ctx.viewport_rect_push};
             recordShapeOverlays(ctx.cmd, frame.ui_shape_overlay, frame, ui_shape_overlay_push);
         }
@@ -3258,6 +3369,7 @@ namespace lfs::vis {
             rc.frame_slot = params.frame_slot;
             rc.viewport_rect_push = viewport_rect_push;
             rc.world_depth_params_push = world_depth_params_push;
+            aperture_environment_ready = false;
             graph_.record(rc, params, [this, command_buffer, rect]() {
                 if (!context->hasActiveRendering()) {
                     return false;
@@ -3286,6 +3398,10 @@ namespace lfs::vis {
                 }
                 scene_image_uploader.shutdown();
                 destroyApertureImages();
+                if (autofocus_pipeline)
+                    vkDestroyPipeline(device, autofocus_pipeline, nullptr);
+                if (autofocus_layout)
+                    vkDestroyPipelineLayout(device, autofocus_layout, nullptr);
                 if (aperture_present_pipeline != VK_NULL_HANDLE)
                     vkDestroyPipeline(device, aperture_present_pipeline, nullptr);
                 if (aperture_present_layout != VK_NULL_HANDLE)
@@ -3354,6 +3470,8 @@ namespace lfs::vis {
                     vkDestroySampler(device, scene_sampler, nullptr);
                 if (scene_descriptor_pool != VK_NULL_HANDLE)
                     vkDestroyDescriptorPool(device, scene_descriptor_pool, nullptr);
+                if (aperture_depth_layout != VK_NULL_HANDLE)
+                    vkDestroyDescriptorSetLayout(device, aperture_depth_layout, nullptr);
                 if (scene_descriptor_layout != VK_NULL_HANDLE)
                     vkDestroyDescriptorSetLayout(device, scene_descriptor_layout, nullptr);
                 if (grid_descriptor_pool != VK_NULL_HANDLE)
@@ -3450,6 +3568,8 @@ namespace lfs::vis {
                                     VkExtent2D framebuffer_extent,
                                     const VulkanViewportPassParams& params) {
         if (impl_) {
+            if (!params.aperture_enabled)
+                impl_->focus_index = -1;
             if (!params.aperture_enabled &&
                 impl_->aperture_preview.image != VK_NULL_HANDLE &&
                 impl_->context->retiredFrameSubmitSerial() >= impl_->aperture_last_use) {

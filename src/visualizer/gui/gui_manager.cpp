@@ -84,6 +84,7 @@
 #include "python/python_runtime.hpp"
 #include "python/runner.hpp"
 #include "python/ui_hooks.hpp"
+#include "rendering/aperture_optics.hpp"
 #include "rendering/coordinate_conventions.hpp"
 #include "rendering/image_layout.hpp"
 #include "rendering/passes/vulkan_viewport_pass.hpp"
@@ -4765,7 +4766,7 @@ namespace lfs::vis::gui {
                         std::chrono::steady_clock::now() + std::chrono::milliseconds(remaining_ms));
                 }
                 if (rendering_manager.apertureAvailable() && settings.depth_of_field &&
-                    settings.focus_point_locked && settings.show_focus_point)
+                    !settings.autofocus && settings.focus_point_locked && settings.show_focus_point)
                     appendPivotShaderOverlay(params, panel, settings, settings.focus_point, 1.0f);
                 if (settings.show_pivot || pivot_animation_active) {
                     const float opacity = settings.show_pivot
@@ -6755,6 +6756,9 @@ namespace lfs::vis::gui {
             // run after params.split_view is populated (split stitching is gated on
             // params.split_view.enabled).
             rendering_manager->bindViewportInteropParams(params, frame_slot, export_locked);
+            params.aperture_background = mesh_frame.aperture_background;
+            params.aperture_background_depth = mesh_frame.aperture_background_depth;
+            params.aperture_splat_size = mesh_frame.aperture_splat_size;
             params.aperture_depth_ready = mesh_frame.aperture_depth_ready &&
                                           aperture_depth_view == params.depth_blit.external_image_view &&
                                           aperture_depth_generation == params.depth_blit.external_image_generation;
@@ -9017,19 +9021,37 @@ namespace lfs::vis::gui {
                 if (aperture_renderer && !viewer_->hasActiveSceneCaptureJob() &&
                     !app_store().vr_state.get().active) {
                     viewport_params.aperture_frame = &frame;
-                    viewport_params.aperture_enabled = aperture_renderer->apertureEnabled() &&
-                                                       !viewport_params.split_view.enabled &&
-                                                       frame.sampled_depth_view != VK_NULL_HANDLE &&
-                                                       (viewport_params.external_scene_image_view == VK_NULL_HANDLE ||
-                                                        viewport_params.aperture_depth_ready);
-                    if (viewport_params.aperture_enabled) {
+                    if (aperture_renderer->apertureEnabled() && !viewport_params.split_view.enabled) {
                         const auto settings = aperture_renderer->getSettings();
+                        const bool dof = settings.depth_of_field && settings.aperture_radius > 0.0f &&
+                                         (viewport_params.external_scene_image_view == VK_NULL_HANDLE ||
+                                          viewport_params.aperture_depth_ready);
+                        viewport_params.aperture_enabled = frame.sampled_depth_view != VK_NULL_HANDLE &&
+                                                           dof;
+                        viewport_params.autofocus = dof && settings.autofocus;
+                        viewport_params.autofocus_settle_time = settings.autofocus_settle_time;
                         viewport_params.aperture_focus_distance = viewer_->effectiveFocusDistance(settings);
-                        viewport_params.aperture_radius = settings.aperture_radius;
+                        const auto& camera = viewport_params.environment;
+                        viewport_params.aperture_focal_length = lensFocalLengthMm(
+                            camera.intrinsics.y, camera.viewport_size.y, settings.focal_length_mm);
+                        viewport_params.aperture_radius = dof ? aperturePupilRadius(settings.aperture_radius,
+                                                                                    viewport_params.aperture_focal_length,
+                                                                                    settings.lens_scene_units_per_meter)
+                                                              : 0.0f;
                         viewport_params.aperture_focus_transition = settings.focus_transition;
                         viewport_params.aperture_focus_falloff = settings.focus_falloff / 100.0f;
-                        viewport_params.aperture_focal_length = settings.focal_length_mm;
                     }
+                }
+                if (viewport_params.aperture_enabled && viewport_params.autofocus) {
+                    const auto generation = aperture_renderer->getViewportProjectionGeneration();
+                    if (autofocus_projection_generation_ != generation ||
+                        autofocus_settle_time_ != viewport_params.autofocus_settle_time) {
+                        autofocus_settle_time_ = viewport_params.autofocus_settle_time;
+                        autofocus_projection_generation_ = generation;
+                        autofocus_settle_until_ = std::chrono::steady_clock::now() + std::chrono::milliseconds(static_cast<int>(1000.0f * autofocus_settle_time_));
+                    }
+                } else {
+                    autofocus_projection_generation_.reset();
                 }
                 if (!vulkan_viewport_pass_) {
                     vulkan_viewport_pass_ = std::make_unique<VulkanViewportPass>();
@@ -10497,6 +10519,8 @@ namespace lfs::vis::gui {
 
     bool GuiManager::needsAnimationFrame() const {
         const auto now = std::chrono::steady_clock::now();
+        if (autofocus_projection_generation_ && now < autofocus_settle_until_)
+            return true;
         if (cameraThumbnailRefreshDue(now)) {
             if (auto* const rendering = viewer_ ? viewer_->getRenderingManager() : nullptr)
                 rendering->markDirty(DirtyFlag::OVERLAY, lfs::vis::FrameReason::Overlay);
