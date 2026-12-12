@@ -1010,6 +1010,17 @@ namespace lfs::vis {
             if (settings_.apply_appearance_correction != sanitized_settings.apply_appearance_correction)
                 viewportInterop().requestAperturePpispRetry();
             settings_ = sanitized_settings;
+            const auto bounded = [](float value, float lo, float hi, float fallback) {
+                return std::isfinite(value) ? std::clamp(value, lo, hi) : fallback;
+            };
+            settings_.haze_mode = std::clamp(settings_.haze_mode, 0, 1);
+            settings_.haze_strength = bounded(settings_.haze_strength, 0.0f, 100.0f, 100.0f);
+            settings_.haze_visibility = bounded(settings_.haze_visibility, 0.01f, 100000.0f, 20.0f);
+            settings_.haze_start = bounded(settings_.haze_start, 0.0f, 100000.0f, 0.0f);
+            settings_.haze_variation = bounded(settings_.haze_variation, 0.0f, 100.0f, 30.0f);
+            settings_.haze_speed = bounded(settings_.haze_speed, 0.0f, 100.0f, 0.0f);
+            for (int i = 0; i < 3; ++i)
+                settings_.haze_color[i] = bounded(settings_.haze_color[i], 0.0f, 1.0f, 0.8f);
             settings_.chromatic_shift = std::isfinite(settings_.chromatic_shift)
                                             ? std::clamp(settings_.chromatic_shift, 0.0f, max_chromatic_shift)
                                             : default_chromatic_shift;

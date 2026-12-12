@@ -525,7 +525,7 @@ namespace lfs::vis {
             addGraphPass(
                 "aperture", P::Geometry,
                 [](const VulkanViewportPassParams& p) {
-                    return p.aperture_enabled && p.aperture_frame;
+                    return needsLensFilter(p) && p.aperture_frame;
                 },
                 [this, rect_of](const ViewportRecordContext& c, const VulkanViewportPassParams& p) {
                     const auto rect = rect_of(c);
@@ -545,7 +545,7 @@ namespace lfs::vis {
             addGraphPass(
                 "scene_capture", P::Geometry,
                 [this](const VulkanViewportPassParams& p) {
-                    return p.record_scene_capture && (!p.aperture_enabled || aperture_recorded);
+                    return p.record_scene_capture && (!needsLensFilter(p) || aperture_recorded);
                 },
                 [](const ViewportRecordContext& c, const VulkanViewportPassParams& p) {
                     (void)p.record_scene_capture(p.scene_capture_context, c.cmd);
@@ -2550,8 +2550,13 @@ namespace lfs::vis {
             return params.aperture_ppisp_active && (params.environment.enabled || !params.mesh_items.empty());
         }
 
+        // Atmosphere alone is already composited by the scene shaders.
+        static bool needsLensFilter(const VulkanViewportPassParams& params) {
+            return params.aperture_enabled && (params.aperture_radius > 0.0f || params.chromatic_shift != 0.0f);
+        }
+
         bool prepareApertureFrame(VulkanViewportPassParams& params) {
-            if (!params.aperture_enabled)
+            if (!needsLensFilter(params))
                 return true;
             // A depth-only fallback after a failed splat allocation cannot
             // resolve transparent silhouettes. Keep mesh-only views valid.
@@ -3286,6 +3291,8 @@ namespace lfs::vis {
             const bool split_active = sceneSplitActive(params);
             const bool split_mesh_panels_active = split_active && !params.mesh_panels.empty();
             VulkanMeshPassParams mesh_params{
+                .haze = params.environment.haze,
+                .haze_profile = params.environment.haze_profile,
                 .camera_backward = params.mesh_camera_backward,
                 .depth_view = params.mesh_depth_view,
                 .depth_view_min = params.mesh_depth_view_min,
@@ -3885,13 +3892,13 @@ namespace lfs::vis {
             impl_->focus_projection_generation = 0;
             if ((!params.aperture_enabled || params.aperture_radius == 0.0f) && !scene_only)
                 impl_->focus_index = -1;
-            if (!params.aperture_enabled && !scene_only &&
+            if (!Impl::needsLensFilter(params) && !scene_only &&
                 impl_->aperture_source.image != VK_NULL_HANDLE &&
                 impl_->context->retiredFrameSubmitSerial() >= impl_->aperture_last_use) {
                 impl_->destroyApertureImages();
             }
             impl_->record(command_buffer, framebuffer_extent, params, scene_only);
-            return !params.aperture_enabled || impl_->aperture_recorded;
+            return !Impl::needsLensFilter(params) || impl_->aperture_recorded;
         }
         return false;
     }

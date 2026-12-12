@@ -1260,6 +1260,10 @@ struct Uniforms {
     uint stochastic_mode;
     uint stochastic_history_valid;
     float aperture_pixels;
+    float haze_strength;
+    uint haze_color;
+    uint haze_padding;
+    float4 haze_profile;
 }
 
 // mip_filter packs MIP filtering (bit 0), exact depth replay (bit 1),

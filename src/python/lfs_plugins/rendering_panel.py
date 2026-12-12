@@ -64,6 +64,7 @@ LOD_BUDGET_HARD_MAX = 500_000_000
 
 BOOL_PROPS = [
     "depth_of_field", "autofocus", "show_focus_point",
+    "haze_enabled",
     "chromatic_aberration_enabled", "chromatic_reverse",
     "selection_outline_holes",
     "show_coord_axes", "show_pivot", "show_grid", "show_camera_frustums", "hide_disabled_camera_frustums",
@@ -77,6 +78,7 @@ BOOL_PROPS = [
 SLIDER_PROPS = [
     "focus_distance", "aperture_fstop", "focus_transition", "focus_falloff",
     "lens_scene_units_per_meter", "autofocus_settle_time",
+    "haze_strength", "haze_visibility", "haze_start", "haze_variation", "haze_speed",
     "stochastic_max_frames", "dof_quality", "chromatic_shift", "chromatic_edge_bias",
     "selection_outline_opacity", "selection_outline_width", "selection_outline_threshold",
     "axes_size", "grid_opacity", "collision_preview_opacity", "camera_frustum_scale", "voxel_size",
@@ -96,6 +98,11 @@ SCRUB_FIELD_DEFS = {
     "focus_distance": ScrubFieldSpec(0.01, 100000.0, 0.01, "%.2f", logarithmic=True),
     "focus_transition": ScrubFieldSpec(0.0, 20.0, 0.05, "%.2f"),
     "focus_falloff": ScrubFieldSpec(0.0, 100.0, 1.0, "%.0f"),
+    "haze_strength": ScrubFieldSpec(0.0, 100.0, 1.0, "%.0f"),
+    "haze_visibility": ScrubFieldSpec(0.01, 100000.0, 0.01, "%.2f", logarithmic=True),
+    "haze_start": ScrubFieldSpec(0.0, 100000.0, 0.01, "%.2f", logarithmic=True),
+    "haze_variation": ScrubFieldSpec(0.0, 100.0, 1.0, "%.0f"),
+    "haze_speed": ScrubFieldSpec(0.0, 100.0, 1.0, "%.0f"),
     "chromatic_shift": ScrubFieldSpec(0.0, 0.8, 0.001, "%.3f"),
     "chromatic_edge_bias": ScrubFieldSpec(0.0, 100.0, 1.0, "%.0f"),
     "dof_quality": ScrubFieldSpec(1, 4, 1, "%d", data_type=int),
@@ -142,6 +149,7 @@ SCRUB_FIELD_DEFS = {
 }
 
 SELECT_PROPS = [
+    "haze_mode",
     "grid_plane", "sh_degree", "raster_backend", "camera_metrics_mode", "mesh_shadow_resolution", "color_tonemapping",
     "transparency_mode",
 ]
@@ -162,10 +170,11 @@ CHROM_FLOAT_PROPS = [
 ]
 
 BACKGROUND_COLOR_PROP = "background_color"
+ENVIRONMENT_COLORS = {BACKGROUND_COLOR_PROP: "editing_background_color", "haze_color": "editing_haze_color"}
 
 COLOR_PROPS = [
     "selection_outline_color",
-    BACKGROUND_COLOR_PROP,
+    *ENVIRONMENT_COLORS,
     "selection_color_preview",
     "selection_color_center_marker",
     "mesh_wireframe_color",
@@ -210,6 +219,14 @@ LOCALE_KEY = {
     "transparency_mode": "main_panel.transparency_mode",
     "stochastic_max_frames": "main_panel.stochastic_max_frames",
     "depth_of_field": "main_panel.depth_of_field",
+    "haze_enabled": "main_panel.haze_enabled",
+    "haze_mode": "main_panel.haze_mode",
+    "haze_strength": "main_panel.haze_strength",
+    "haze_visibility": "main_panel.haze_visibility",
+    "haze_start": "main_panel.haze_start",
+    "haze_variation": "main_panel.haze_variation",
+    "haze_speed": "main_panel.haze_speed",
+    "haze_color": "main_panel.haze_color",
     "chromatic_aberration_enabled": "main_panel.chromatic_aberration",
     "chromatic_shift": "main_panel.chromatic_shift",
     "chromatic_edge_bias": "main_panel.chromatic_edge_bias",
@@ -531,7 +548,7 @@ class RenderingPanel(Panel):
         model.bind_func("label_lod_max_splats", lambda: _prop_label("lod_max_splats"))
 
         for prop_id in COLOR_PROPS:
-            if prop_id == BACKGROUND_COLOR_PROP:
+            if prop_id in ENVIRONMENT_COLORS:
                 for suffix, channel_index in COLOR_CHANNELS:
                     field = _color_channel_field(prop_id, suffix)
                     self._color_text_bufs[field] = None
@@ -631,10 +648,8 @@ class RenderingPanel(Panel):
         model.bind_func("picker_r", lambda: float(self._picker_color()[0]))
         model.bind_func("picker_g", lambda: float(self._picker_color()[1]))
         model.bind_func("picker_b", lambda: float(self._picker_color()[2]))
-        model.bind_func(
-            "editing_background_color",
-            lambda: self._color_edit_prop == BACKGROUND_COLOR_PROP,
-        )
+        for prop, binding in ENVIRONMENT_COLORS.items():
+            model.bind_func(binding, lambda p=prop: self._color_edit_prop == p)
 
         model.bind_func("is_windows", lambda: lf.ui.is_windows_platform())
         model.bind_event("save_defaults", lambda *_: lf.ui.capture_rendering_defaults())
@@ -1086,7 +1101,7 @@ class RenderingPanel(Panel):
         hex_field = f"{prop_id}_hex"
         if hex_field in self._color_text_bufs:
             self._color_text_bufs[hex_field] = w.color_to_hex(color)
-        if prop_id == BACKGROUND_COLOR_PROP:
+        if prop_id in ENVIRONMENT_COLORS:
             for suffix, channel_index in COLOR_CHANNELS:
                 field = _color_channel_field(prop_id, suffix)
                 self._color_text_bufs[field] = w.color_channel_text(color, channel_index)
@@ -1239,7 +1254,8 @@ class RenderingPanel(Panel):
             body = self._doc.get_element_by_id("body")
             if body is not None:
                 panel_height = float(body.client_height)
-        top = color_picker_popup_top(my, panel_height, _COLOR_PICKER_POPUP_HEIGHT * scale)
+        height = _COLOR_PICKER_POPUP_HEIGHT + (32 if self._color_edit_prop in ENVIRONMENT_COLORS else 0)
+        top = color_picker_popup_top(my, panel_height, height * scale)
         self._popup_el.set_property("left", f"{left}px")
         self._popup_el.set_property("top", f"{top}px")
         self._popup_el.set_class("visible", True)
@@ -1247,7 +1263,8 @@ class RenderingPanel(Panel):
             self._handle.dirty("picker_r")
             self._handle.dirty("picker_g")
             self._handle.dirty("picker_b")
-            self._handle.dirty("editing_background_color")
+            for binding in ENVIRONMENT_COLORS.values():
+                self._handle.dirty(binding)
 
     def _on_color_click(self, handle, event, args):
         del handle
@@ -1325,7 +1342,8 @@ class RenderingPanel(Panel):
         if self._popup_el:
             self._popup_el.set_class("visible", False)
         if self._handle:
-            self._handle.dirty("editing_background_color")
+            for binding in ENVIRONMENT_COLORS.values():
+                self._handle.dirty(binding)
 
     def _set_ppisp_mode(self, v):
         s = lf.get_render_settings()
@@ -1358,7 +1376,7 @@ class RenderingPanel(Panel):
             suffix_text = f"_{suffix}"
             if field.endswith(suffix_text):
                 prop_id = field[: -len(suffix_text)]
-                if prop_id == BACKGROUND_COLOR_PROP:
+                if prop_id in ENVIRONMENT_COLORS:
                     return prop_id, channel_index
         return None
 

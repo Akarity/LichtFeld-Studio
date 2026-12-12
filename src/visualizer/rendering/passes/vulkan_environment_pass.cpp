@@ -1261,12 +1261,12 @@ namespace lfs::vis {
                                           params.rotation_radians,
                                           params.camera_to_world)
                                     : params.camera_to_world;
-            // mat3 → mat4 with column-major glm layout (last column unused).
+            // The direction transform uses only the first three columns. The last holds airlight at infinity.
             const float m[16] = {
                 r[0][0], r[0][1], r[0][2], 0.0f,
                 r[1][0], r[1][1], r[1][2], 0.0f,
                 r[2][0], r[2][1], r[2][2], 0.0f,
-                0.0f, 0.0f, 0.0f, 1.0f};
+                params.haze.r, params.haze.g, params.haze.b, params.haze.a};
             std::memcpy(push.cam_to_world, m, sizeof(push.cam_to_world));
             push.intrinsics[0] = params.intrinsics.x;
             push.intrinsics[1] = params.intrinsics.y;

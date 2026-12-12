@@ -24,8 +24,12 @@ namespace lfs::vis {
     inline constexpr float max_chromatic_shift = 0.8f;
     inline constexpr float default_chromatic_edge_bias = 75.0f;
 
+    constexpr bool hasAtmosphere(const auto& settings) {
+        return settings.haze_enabled && settings.haze_strength > 0.0f;
+    }
+
     constexpr bool hasLensEffects(const auto& settings) {
-        return (settings.depth_of_field && settings.aperture_radius > 0.0f) ||
+        return hasAtmosphere(settings) || (settings.depth_of_field && settings.aperture_radius > 0.0f) ||
                (settings.chromatic_aberration_enabled && settings.chromatic_shift > 0.0f);
     }
 

@@ -117,5 +117,6 @@ void main() {
         color = aces_tonemap(color);
         color = pow(color, vec3(1.0 / 2.2));
     }
-    outColor = vec4(color, 1.0);
+    vec4 air = push.cam_to_world[3];
+    outColor = vec4(mix(color, air.rgb, air.a), 1.0);
 }

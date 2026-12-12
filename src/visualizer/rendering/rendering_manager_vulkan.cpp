@@ -2651,6 +2651,30 @@ namespace lfs::vis {
             aperture_available_ = scene_supports_aperture;
             aperture_requires_ppisp_ = appearance_active;
             aperture_enabled_ = aperture_eligible;
+            const bool haze = aperture_eligible && hasAtmosphere(frame_settings);
+            const bool fog = frame_settings.haze_mode == 1;
+            const bool drift = haze && frame_settings.haze_variation > 0.0f && frame_settings.haze_speed > 0.0f;
+            // Still exports sample the displayed phase. Only a moving viewport
+            // advances it, without invalidating the camera or autofocus.
+            if (context.on_screen && !context.viewport_capture) {
+                if (drift) {
+                    if (haze_tick_ != std::chrono::steady_clock::time_point{}) {
+                        const float dt = std::chrono::duration<float>(now - haze_tick_).count();
+                        haze_phase_ += std::min(dt, 0.1f) * frame_settings.haze_speed * 0.003f;
+                    }
+                    haze_tick_ = now;
+                    markDirty(DirtyFlag::BACKGROUND, FrameReason::Playback, "atmosphere");
+                } else {
+                    haze_tick_ = {};
+                    if (!frame_settings.haze_enabled)
+                        haze_phase_ = 0.0f;
+                }
+            }
+            const float ceiling = fog ? 1.0f : 0.35f;
+            viewport_haze_ = glm::vec4(frame_settings.haze_color, haze ? ceiling * frame_settings.haze_strength * 0.01f : 0.0f);
+            haze_profile_ = glm::vec4((fog ? -1.0f : 1.0f) / frame_settings.haze_visibility,
+                                      frame_settings.haze_start, frame_settings.haze_variation * 0.01f,
+                                      haze_phase_);
         }
         if (vksplat_viewport_renderer_) {
             vksplat_viewport_renderer_->invalidateStochasticHistory(frame_dirty);
@@ -4827,6 +4851,12 @@ namespace lfs::vis {
             }
         } else if (has_visible_gaussian_model && hasRenderableGaussians(model)) {
             auto request = buildViewportRenderRequest(frame_ctx, render_size);
+            if (aperture_eligible && viewport_haze_.w > 0.0f) {
+                request.viewport_haze = viewport_haze_;
+                request.haze_profile = haze_profile_;
+                request.frame_view.background_color = glm::mix(request.frame_view.background_color,
+                                                               glm::vec3(viewport_haze_), viewport_haze_.w);
+            }
             if (aperture_eligible && context.viewport_capture) {
                 // Match normal still exports. Gaussian dilation is specified
                 // in viewport pixels, even when supersampling the lens.

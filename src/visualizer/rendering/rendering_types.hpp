@@ -308,6 +308,14 @@ namespace lfs::vis {
 
         // Core rendering settings
         float focal_length_mm = lfs::rendering::DEFAULT_FOCAL_LENGTH_MM;
+        bool haze_enabled = false;
+        int haze_mode = 0;
+        float haze_strength = 100.0f;
+        float haze_visibility = 20.0f;
+        float haze_start = 0.0f;
+        float haze_variation = 30.0f;
+        float haze_speed = 0.0f;
+        glm::vec3 haze_color{0.78f, 0.80f, 0.82f};
         bool chromatic_aberration_enabled = false;
         float chromatic_shift = default_chromatic_shift;
         float chromatic_edge_bias = default_chromatic_edge_bias;

@@ -154,24 +154,26 @@ def test_lens_effects_are_unavailable_in_gt_comparison(comparison):
     _editor(endpoint, """import lichtfeld as lf
 lens = lf.get_render_settings()
 saved_lens = (lens.focus_distance, lens.aperture_radius, lens.depth_of_field,
-              lens.chromatic_aberration_enabled, lens.chromatic_shift)
+              lens.chromatic_aberration_enabled, lens.chromatic_shift, lens.haze_enabled)
 """)
     try:
-        for dof in (False, True):
+        for dof, ca, haze in ((False, True, False), (False, False, True), (True, True, True)):
             _editor(endpoint, f"""lens.focus_distance = 1.0
 lens.aperture_radius = 1.0
 lens.depth_of_field = {dof}
-lens.chromatic_aberration_enabled = True
+lens.chromatic_aberration_enabled = {ca}
 lens.chromatic_shift = 0.8
+lens.haze_enabled = {haze}
 """)
             requested = _image(endpoint)
             _editor(endpoint, f"""assert lf.ui.is_gt_comparison_active()
 assert lf.get_render_settings().depth_of_field == {dof}
-assert lf.get_render_settings().chromatic_aberration_enabled
+assert lf.get_render_settings().chromatic_aberration_enabled == {ca}
+assert lf.get_render_settings().haze_enabled == {haze}
 assert not lf.viewport_depth_of_field_available()
 """)
             assert ImageChops.difference(baseline, requested).getbbox() is None
     finally:
         _editor(endpoint, """(lens.focus_distance, lens.aperture_radius, lens.depth_of_field,
- lens.chromatic_aberration_enabled, lens.chromatic_shift) = saved_lens
+ lens.chromatic_aberration_enabled, lens.chromatic_shift, lens.haze_enabled) = saved_lens
 """)

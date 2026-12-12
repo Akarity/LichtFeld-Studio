@@ -25,6 +25,7 @@ import lfs;
 #define LFS_COLOR_UINT uint
 #define LFS_COLOR_MIX lerp
 #include "display_color.inc"
+#include "camera_atmosphere.inc"
 
 
 #ifndef LFS_3DGUT_PROJECTION
@@ -1550,6 +1551,13 @@ void main(
     }
     if (uniforms.splat_render_profile == 1u && uniforms.color_tonemapping != 0u) {
         splat.rgb = lfsDisplaySplat(splat.rgb, uniforms.color_tonemapping, uniforms.color_exposure);
+    }
+    // Tint straight radiance before alpha blending and lens peeling. Both
+    // layers keep their original coverage, including sub-median splats.
+    if (uniforms.haze_strength > 0.0f) {
+        uint rgb = uniforms.haze_color;
+        float3 air = float3(rgb & 255u, (rgb >> 8u) & 255u, (rgb >> 16u) & 255u) / 255.0f;
+        splat.rgb = applyAtmosphere(splat.rgb, sort_delta, float4(air, uniforms.haze_strength), uniforms.haze_profile);
     }
     write_t3_float3(splat.rgb, out_idx, out_rgb);
     write_overlay_byte(out_overlay_flags, out_idx, overlay_flags, uniforms.lod_enabled);

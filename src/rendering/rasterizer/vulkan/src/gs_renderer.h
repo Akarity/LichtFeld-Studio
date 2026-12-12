@@ -130,10 +130,15 @@ PACK_STRUCT(struct VulkanGSRendererUniforms {
     uint32_t stochastic_mode;
     uint32_t stochastic_history_valid;
     float aperture_pixels;
-    uint32_t padding_after_aperture[3];
+    // Keep projection push constants within 256 bytes.
+    float haze_strength;
+    uint32_t haze_color;
+    uint32_t haze_padding;
+    float haze_profile[4];
 });
-static_assert(sizeof(VulkanGSRendererUniforms) == 240);
+static_assert(sizeof(VulkanGSRendererUniforms) == 256);
 static_assert(offsetof(VulkanGSRendererUniforms, aperture_pixels) == 224);
+static_assert(offsetof(VulkanGSRendererUniforms, haze_profile) == 240);
 static_assert(offsetof(VulkanGSRendererUniforms, shN_address) % 8 == 0);
 static_assert(offsetof(VulkanGSRendererUniforms, dist_coeffs) % 16 == 0);
 

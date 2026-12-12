@@ -9548,6 +9548,9 @@ namespace lfs::vis {
         const bool peel = request.viewport_aperture_radius > 0.0f &&
                           !synchronize_input_upload && !depth_capture_mode_ && !depth_capture_expected_ && !request.normal_view &&
                           output_slot == OutputSlot::Main;
+        uniforms.haze_strength = request.viewport_haze.w;
+        uniforms.haze_color = glm::packUnorm4x8(request.viewport_haze);
+        std::memcpy(uniforms.haze_profile, &request.haze_profile, sizeof(uniforms.haze_profile));
         if (peel)
             uniforms.aperture_pixels = uniforms.fy * request.viewport_aperture_radius;
         renderer_.setDepthCapture(depth_capture_mode_ || request.normal_view || peel);

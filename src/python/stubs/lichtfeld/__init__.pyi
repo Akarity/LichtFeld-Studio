@@ -1587,7 +1587,7 @@ def export_viewport_image(path: str, format: str = '', width: int = 0, height: i
         format: 'png', 'jpg', or empty to infer from path.
         width: Target width in pixels. If zero with a positive height, preserves viewport aspect.
         height: Target height in pixels. If both dimensions are zero, uses the current viewport size.
-            Opaque exports include active viewport depth of field and chromatic aberration when available.
+            Opaque exports include active viewport atmosphere, depth of field and chromatic aberration when available.
         transparent: For PNG only, export straight RGBA from the preview renderer.
         jpeg_quality: JPEG compression quality in [1, 100].
         include_provenance: When true, writes a full Comment stamp on PNG and JPEG; when false, a minimal build stamp is still embedded.

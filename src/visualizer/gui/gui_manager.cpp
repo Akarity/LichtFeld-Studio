@@ -6893,12 +6893,18 @@ namespace lfs::vis::gui {
             const bool dof = settings.depth_of_field && settings.aperture_radius > 0.0f &&
                              (params.external_scene_image_view == VK_NULL_HANDLE ||
                               params.aperture_depth_ready);
+            const auto haze = rendering.viewportHaze();
+            if (haze.w > 0.0f) {
+                params.environment.haze = haze;
+                params.environment.haze_profile = rendering.hazeProfile();
+                params.background_color = glm::mix(params.background_color, glm::vec3(haze), haze.w);
+            }
             if (settings.chromatic_aberration_enabled) {
                 params.chromatic_shift = settings.chromatic_shift * (settings.chromatic_reverse ? -0.01f : 0.01f);
                 params.chromatic_edge_bias = settings.chromatic_edge_bias * 0.01f;
             }
             params.aperture_enabled = settings.depth_of_field ? dof && frame.sampled_depth_view != VK_NULL_HANDLE
-                                                              : params.chromatic_shift != 0.0f;
+                                                              : params.chromatic_shift != 0.0f || haze.w > 0.0f;
             params.autofocus = dof && settings.autofocus;
             params.autofocus_settle_time = settings.autofocus_settle_time;
             params.dof_quality = settings.dof_quality;

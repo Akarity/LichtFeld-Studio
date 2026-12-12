@@ -71,6 +71,8 @@ namespace lfs::vis {
                               Layers };
 
     struct VulkanMeshPassParams {
+        glm::vec4 haze{0.0f};
+        glm::vec4 haze_profile{0.0f};
         glm::mat4 view_projection{1.0f};
         glm::vec3 camera_position{0.0f};
         glm::vec3 camera_backward{0.0f, 0.0f, 1.0f};

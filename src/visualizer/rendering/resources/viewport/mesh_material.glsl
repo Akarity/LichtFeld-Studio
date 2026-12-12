@@ -1,6 +1,9 @@
 // SPDX-FileCopyrightText: 2026 LichtFeld Studio Authors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+#define LFS_MESH_ATMOSPHERE
+#include "../../../../rendering/rasterizer/vulkan/shader/src/slang/camera_atmosphere.inc"
+
 layout(location = 0) in vec3 inWorldPos;
 layout(location = 1) in vec3 inNormal;
 layout(location = 2) in vec2 inTexcoord;
@@ -24,6 +27,8 @@ layout(set = 0, binding = 0) uniform LightUbo {
     mat4 light_vp;   // light view-projection (for sampling shadow map)
     vec4 camera_forward; // xyz = world-space view direction
     vec4 depth_view; // x = enabled, y = near, z = far, w = grayscale
+    vec4 haze;
+    vec4 haze_profile;
     mat4 view;
     mat4 projection;
 } u_light;
@@ -202,6 +207,9 @@ void main() {
         color = mix(color, vec3(luma), 0.6);
     }
 
+    if (u_light.haze.w > 0.0) {
+        color = applyAtmosphere(color, inWorldPos - u_light.camera_pos.xyz, u_light.haze, u_light.haze_profile);
+    }
     outColor = vec4(color, albedo.a);
 #ifdef LFS_MESH_LENS
     outCompositeColor = outColor;

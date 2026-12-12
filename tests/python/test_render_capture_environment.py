@@ -35,6 +35,63 @@ def _write_splats(path, vertices):
             output.write(struct.pack("<17f", *vertex))
 
 
+def test_atmosphere_preserves_dark_detail_and_translucent_coverage(tmp_path):
+    import numpy as np
+    from PIL import Image
+    from test_api_camera_project_runtime import _editor
+
+    # Dark stripes behind a translucent foreground with no median-depth
+    # crossing of its own. Only the distant layer should receive airlight.
+    model = tmp_path / "mist.ply"
+    vertices = [
+        (x * .04, y * .04, 4, 0, 0, 0, dc, dc, dc, 6, -3, -3, -4, 1, 0, 0, 0)
+        for y in range(-32, 33) for x in range(-50, 51)
+        for dc in [-1.6 if y % 6 < 3 else -1.2]
+    ]
+    vertices.append((0, 0, 1, 0, 0, 0, -1.5, -1.5, -1.5, -.4, -2.7, -2.7, -5, 1, 0, 0, 0))
+    _write_splats(model, vertices)
+    with isolated_app(tmp_path) as endpoint:
+        _tool(endpoint, "scene_load_ply", {"path": str(model)})
+        job = _tool(endpoint, "runtime_job_wait", {"job_id": "import.dataset", "timeout_ms": 60000})
+        assert job["success"], job
+        _editor(endpoint, """import lichtfeld as lf
+lf.set_camera((0,0,0), (0,0,-1))
+s = lf.get_render_settings()
+s.show_grid = False
+s.focal_length_mm = 60
+s.haze_color = (0.8, 0.6, 0.4)
+s.haze_visibility = 2
+s.haze_start = 1.5
+s.haze_variation = 0
+s.haze_enabled = True
+""")
+
+        def render(name, code):
+            path = tmp_path / f"{backend}-{name}.png"
+            _editor(endpoint, code + f"\nlf.export_viewport_image({str(path)!r}, "
+                    "width=600, height=400, include_provenance=False)")
+            with Image.open(path) as image:
+                return np.asarray(image.convert("RGB"), dtype=np.int16)
+
+        for backend in ("3dgs", "3dgut"):
+            base = render("clear", f"s.raster_backend={backend!r}; s.haze_strength=0; s.haze_mode='haze'")
+            light = render("light", "s.haze_strength=20")
+            fog = render("fog", "s.haze_strength=100; s.haze_mode='fog'")
+            stripe = np.s_[100:300, 70:100, 0]
+            assert base[stripe].std() > 5
+            assert light[stripe].std() >= .85 * base[stripe].std()
+            assert 5 < (light - base)[stripe].mean() < 18
+            assert abs(fog[200, 80] - [204, 153, 102]).max() < 5
+            # The near splat still contributes its original dark color.
+            assert 105 < fog[200, 300, 0] < 150
+            varied = render("varied", "s.haze_variation=100")
+            assert (varied - fog)[stripe].std() > 1
+            assert np.array_equal(varied, render("still", "s.haze_speed=0"))
+            restored = render("restored", "s.haze_variation=0; s.haze_start=10")
+            assert abs(restored[stripe] - base[stripe]).mean() < 2
+            _editor(endpoint, "s.haze_start=1.5")
+
+
 def test_chromatic_aberration_preserves_focus_and_moves_only_red_and_blue(tmp_path):
     import numpy as np
     from PIL import Image

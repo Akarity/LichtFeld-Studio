@@ -1471,6 +1471,31 @@ namespace {
         EXPECT_TRUE(renderSettingsFromProjectJson(written));
     }
 
+    TEST(P5SessionChapterTest, CameraAtmosphereDoesNotLeakIntoOlderViews) {
+        lfs::vis::RenderSettings settings;
+        settings.haze_enabled = true;
+        settings.haze_mode = 1;
+        settings.haze_color = {0.35f, 0.55f, 0.65f};
+        settings.haze_speed = 45.0f;
+        settings.haze_start = 1.5f;
+        auto json = renderSettingsToProjectJson(settings);
+        auto restored = renderSettingsFromProjectJson(json);
+        ASSERT_TRUE(restored);
+        EXPECT_TRUE(restored->haze_enabled);
+        EXPECT_EQ(restored->haze_mode, 1);
+        EXPECT_EQ(restored->haze_color, settings.haze_color);
+        EXPECT_FLOAT_EQ(restored->haze_speed, 45.0f);
+        EXPECT_FLOAT_EQ(restored->haze_start, 1.5f);
+
+        for (const auto* key : {"haze_enabled", "haze_mode", "haze_color", "haze_speed", "haze_start"})
+            json.erase(key);
+        restored = renderSettingsFromProjectJson(json, settings);
+        ASSERT_TRUE(restored);
+        EXPECT_FALSE(restored->haze_enabled);
+        EXPECT_FLOAT_EQ(restored->haze_speed, 0.0f);
+        EXPECT_EQ(restored->haze_color, lfs::vis::RenderSettings{}.haze_color);
+    }
+
     TEST(P5SessionChapterTest, ChromaticAberrationRestoresPerViewAndMigratesSignedShift) {
         lfs::vis::RenderSettings settings;
         settings.chromatic_aberration_enabled = true;

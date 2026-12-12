@@ -864,6 +864,15 @@ namespace lfs::python {
 
         // View Settings
         add_float(&Proxy::focal_length_mm, "focal_length_mm", "Focal Length", "Focal length in mm", 35.0, 10.0, 200.0);
+        add_bool(&Proxy::haze_enabled, "haze_enabled", "Atmosphere", "Enable camera atmosphere", false);
+        add_int_enum(&Proxy::haze_mode, "haze_mode", "Atmosphere type", "Distance attenuation profile",
+                     {{"Haze", "haze", 0}, {"Fog", "fog", 1}}, 0);
+        add_float(&Proxy::haze_strength, "haze_strength", "Strength", "Percentage of the selected atmosphere", 100.0, 0.0, 100.0);
+        add_float(&Proxy::haze_visibility, "haze_visibility", "Range", "Distance beyond the start to reach 98% of the effect in scene units", 20.0, 0.01, 100000.0);
+        add_float(&Proxy::haze_start, "haze_start", "Start distance", "Clear distance from the camera in scene units", 0.0, 0.0, 100000.0);
+        add_float(&Proxy::haze_variation, "haze_variation", "Variation", "Spatial variation of atmospheric density in percent", 30.0, 0.0, 100.0);
+        add_float(&Proxy::haze_speed, "haze_speed", "Drift speed", "Relative motion speed in percent, zero for still air", 0.0, 0.0, 100.0);
+        add_color3(&Proxy::haze_color, "haze_color", "Atmosphere color", "Scattered light color", {0.78f, 0.80f, 0.82f});
         add_bool(&Proxy::chromatic_aberration_enabled, "chromatic_aberration_enabled", "Chromatic Aberration", "Simulate lateral chromatic aberration", false);
         add_float(&Proxy::chromatic_shift, "chromatic_shift", "Corner Shift", "Red and blue shift per channel as a percentage of the image radius", vis::default_chromatic_shift, 0.0, vis::max_chromatic_shift);
         add_float(&Proxy::chromatic_edge_bias, "chromatic_edge_bias", "Edge Bias", "Blend linear magnification into cubic radial distortion in percent", vis::default_chromatic_edge_bias, 0.0, 100.0);
@@ -1855,7 +1864,7 @@ Args:
     format: 'png', 'jpg', or empty to infer from path.
     width: Target width in pixels. If zero with a positive height, preserves viewport aspect.
     height: Target height in pixels. If both dimensions are zero, uses the current viewport size.
-        Opaque exports include active viewport depth of field and chromatic aberration when available.
+        Opaque exports include active viewport atmosphere, depth of field and chromatic aberration when available.
     transparent: For PNG only, export straight RGBA from the preview renderer.
     jpeg_quality: JPEG compression quality in [1, 100].
     include_provenance: When true, writes a full Comment stamp on PNG and JPEG; when false, a minimal build stamp is still embedded.
