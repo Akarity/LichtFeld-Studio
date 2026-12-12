@@ -82,6 +82,9 @@ namespace lfs::vis {
         float haze_visibility = 20.0f;
         float haze_start = 0.0f;
         float haze_variation = 30.0f;
+        float haze_scale = 100.0f;
+        float haze_turbulence = 45.0f;
+        float haze_direction = 0.0f;
         float haze_speed = 0.0f;
         std::array<float, 3> haze_color{0.78f, 0.80f, 0.82f};
         bool chromatic_aberration_enabled = false;

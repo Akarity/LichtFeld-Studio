@@ -3293,6 +3293,7 @@ namespace lfs::vis {
             VulkanMeshPassParams mesh_params{
                 .haze = params.environment.haze,
                 .haze_profile = params.environment.haze_profile,
+                .haze_shape = params.environment.haze_shape,
                 .camera_backward = params.mesh_camera_backward,
                 .depth_view = params.mesh_depth_view,
                 .depth_view_min = params.mesh_depth_view_min,

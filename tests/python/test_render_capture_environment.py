@@ -92,6 +92,51 @@ s.haze_enabled = True
             _editor(endpoint, "s.haze_start=1.5")
 
 
+def test_atmosphere_is_continuous_across_splat_sort_changes(tmp_path):
+    import numpy as np
+    from PIL import Image
+    from test_api_camera_project_runtime import _editor
+
+    # A subpixel pan across x=0 reverses the order of many overlapping,
+    # coplanar splats. Their contribution must share one atmospheric ray.
+    model = tmp_path / "fog_plane.ply"
+    scale = math.log(.26)
+    _write_splats(model, [
+        (.3*x, .3*y, 4, 0, 0, 0, -1.45, -1.45, -1.45, 7, scale, scale, -6, 1, 0, 0, 0)
+        for x in range(-10, 11) for y in range(-8, 9)
+    ])
+    with isolated_app(tmp_path) as endpoint:
+        _tool(endpoint, "scene_load_ply", {"path": str(model)})
+        job = _tool(endpoint, "runtime_job_wait", {"job_id": "import.dataset", "timeout_ms": 60000})
+        assert job["success"], job
+        _editor(endpoint, """import lichtfeld as lf
+s = lf.get_render_settings()
+s.show_grid = False
+s.focal_length_mm = 35
+s.haze_enabled = True
+s.haze_mode = "fog"
+s.haze_color = (.8, .8, .8)
+s.haze_visibility = 9
+s.haze_variation = 100
+""")
+
+        def sample(x, size):
+            path = tmp_path / f"{backend}-{x}-{size}.png"
+            _editor(endpoint, f"""lf.set_camera(({x},0,0), ({x},0,-1))
+s.haze_scale = {size}
+lf.export_viewport_image({str(path)!r}, width=720, height=480, include_provenance=False)
+""")
+            with Image.open(path) as image:
+                return np.asarray(image.convert("L"), dtype=np.int16)
+
+        for backend in ("3dgs", "3dgut"):
+            _editor(endpoint, f"s.raster_backend={backend!r}")
+            left = sample(-.0001, 100)
+            right = sample(.0001, 100)
+            assert abs(left - right).max() <= 2
+            assert np.mean(abs(sample(.0001, 170) - right)) > 2
+
+
 def test_chromatic_aberration_preserves_focus_and_moves_only_red_and_blue(tmp_path):
     import numpy as np
     from PIL import Image

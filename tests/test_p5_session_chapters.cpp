@@ -1477,6 +1477,9 @@ namespace {
         settings.haze_mode = 1;
         settings.haze_color = {0.35f, 0.55f, 0.65f};
         settings.haze_speed = 45.0f;
+        settings.haze_direction = 270.0f;
+        settings.haze_scale = 72.0f;
+        settings.haze_turbulence = 85.0f;
         settings.haze_start = 1.5f;
         auto json = renderSettingsToProjectJson(settings);
         auto restored = renderSettingsFromProjectJson(json);
@@ -1485,14 +1488,21 @@ namespace {
         EXPECT_EQ(restored->haze_mode, 1);
         EXPECT_EQ(restored->haze_color, settings.haze_color);
         EXPECT_FLOAT_EQ(restored->haze_speed, 45.0f);
+        EXPECT_FLOAT_EQ(restored->haze_direction, 270.0f);
+        EXPECT_FLOAT_EQ(restored->haze_scale, 72.0f);
+        EXPECT_FLOAT_EQ(restored->haze_turbulence, 85.0f);
         EXPECT_FLOAT_EQ(restored->haze_start, 1.5f);
 
-        for (const auto* key : {"haze_enabled", "haze_mode", "haze_color", "haze_speed", "haze_start"})
+        for (const auto* key : {"haze_enabled", "haze_mode", "haze_color", "haze_speed", "haze_start",
+                                "haze_direction", "haze_scale", "haze_turbulence"})
             json.erase(key);
         restored = renderSettingsFromProjectJson(json, settings);
         ASSERT_TRUE(restored);
         EXPECT_FALSE(restored->haze_enabled);
         EXPECT_FLOAT_EQ(restored->haze_speed, 0.0f);
+        EXPECT_FLOAT_EQ(restored->haze_direction, 0.0f);
+        EXPECT_FLOAT_EQ(restored->haze_scale, 100.0f);
+        EXPECT_FLOAT_EQ(restored->haze_turbulence, 45.0f);
         EXPECT_EQ(restored->haze_color, lfs::vis::RenderSettings{}.haze_color);
     }
 

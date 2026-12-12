@@ -2660,21 +2660,26 @@ namespace lfs::vis {
                 if (drift) {
                     if (haze_tick_ != std::chrono::steady_clock::time_point{}) {
                         const float dt = std::chrono::duration<float>(now - haze_tick_).count();
-                        haze_phase_ += std::min(dt, 0.1f) * frame_settings.haze_speed * 0.003f;
+                        // Integrate displacement so changing wind never rotates the accumulated path.
+                        // Ignore a suspended viewport, not slow frames.
+                        if (dt <= 2.0f) {
+                            const double angle = glm::radians(static_cast<double>(frame_settings.haze_direction));
+                            haze_drift_ += glm::dvec2(std::cos(angle), std::sin(angle)) *
+                                           (dt * frame_settings.haze_speed * 0.0015);
+                        }
                     }
                     haze_tick_ = now;
                     markDirty(DirtyFlag::BACKGROUND, FrameReason::Playback, "atmosphere");
                 } else {
                     haze_tick_ = {};
-                    if (!frame_settings.haze_enabled)
-                        haze_phase_ = 0.0f;
                 }
             }
             const float ceiling = fog ? 1.0f : 0.35f;
             viewport_haze_ = glm::vec4(frame_settings.haze_color, haze ? ceiling * frame_settings.haze_strength * 0.01f : 0.0f);
             haze_profile_ = glm::vec4((fog ? -1.0f : 1.0f) / frame_settings.haze_visibility,
-                                      frame_settings.haze_start, frame_settings.haze_variation * 0.01f,
-                                      haze_phase_);
+                                      frame_settings.haze_start, glm::vec2(haze_drift_));
+            haze_shape_ = glm::vec4(frame_settings.haze_variation * 0.01f, frame_settings.haze_turbulence * 0.01f,
+                                    frame_settings.haze_scale / 300.0f, 0.0f);
         }
         if (vksplat_viewport_renderer_) {
             vksplat_viewport_renderer_->invalidateStochasticHistory(frame_dirty);
@@ -4854,6 +4859,7 @@ namespace lfs::vis {
             if (aperture_eligible && viewport_haze_.w > 0.0f) {
                 request.viewport_haze = viewport_haze_;
                 request.haze_profile = haze_profile_;
+                request.haze_shape = haze_shape_;
                 request.frame_view.background_color = glm::mix(request.frame_view.background_color,
                                                                glm::vec3(viewport_haze_), viewport_haze_.w);
             }

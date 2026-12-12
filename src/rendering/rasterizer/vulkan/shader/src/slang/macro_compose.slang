@@ -7,6 +7,7 @@
 #include "config.slang"
 
 import utils;
+#include "camera_atmosphere.inc"
 
 #ifndef LFS_RASTER_OVERLAYS
 #define LFS_RASTER_OVERLAYS 0
@@ -85,7 +86,9 @@ bool depth_intersects_pixels(Splat_2D_AlphaBlend g, uint2 origin, uint2 maximum,
 #endif
                                 inout float4 curr_pixel_state,
                                 inout float median_depth,
-                                inout bool thread_active, inout ApertureLayer behind, float aperture_pixels, float image_height) {
+                                inout bool thread_active, inout ApertureLayer behind, float aperture_pixels, float image_height,
+                                AtmosphereRay column) {
+    const bool atmosphere = column.air.a > 0.0f;
     const uint lane = WaveGetLaneIndex();
     const uint width = WaveGetLaneCount();
     for (uint block = range_start; block < range_end && WaveActiveAnyTrue(thread_active); block += width) {
@@ -127,7 +130,7 @@ bool depth_intersects_pixels(Splat_2D_AlphaBlend g, uint2 origin, uint2 maximum,
             if (!thread_active || !overlaps)
                 continue;
 
-            if (aperture_pixels > 0.0f)
+            if (aperture_pixels > 0.0f || atmosphere)
                 g.rgb = clamp(read_t3_float3(int32_t(slot), rgb), float3(0.0f), float3(MAX_BLEND_COLOR));
             float4 gauss_rgba;
             if (!spark_rad_opacity_path && splat_render_profile == 0u) {
@@ -144,6 +147,8 @@ bool depth_intersects_pixels(Splat_2D_AlphaBlend g, uint2 origin, uint2 maximum,
             }
             if (gauss_rgba.a < ALPHA_THRESHOLD)
                 continue;
+            if (atmosphere)
+                gauss_rgba = applyAtmosphere(gauss_rgba, splat_depth, column);
 
 #if LFS_RASTER_OVERLAYS
             // Overlay attributes remain keyed by source slot. Hoisted uniforms
@@ -203,7 +208,7 @@ bool depth_intersects_pixels(Splat_2D_AlphaBlend g, uint2 origin, uint2 maximum,
 
             if (aperture_pixels > 0.0f)
                 blend_aperture_layer(behind, gauss_rgba, splat_depth, aperture_pixels, image_height, g.inv_cov_vs_opacity.xyz);
-            if (aperture_pixels > 0.0f && median_depth < FAR_DEPTH) {
+            if (aperture_pixels > 0.0f && (atmosphere ? curr_pixel_state.a < 0.0001f : median_depth < FAR_DEPTH)) {
                 thread_active = behind.state.a >= 0.0001f;
                 continue;
             }
@@ -213,10 +218,10 @@ bool depth_intersects_pixels(Splat_2D_AlphaBlend g, uint2 origin, uint2 maximum,
                 curr_pixel_state.a > 0.5f &&
                 transmittance <= 0.5f) {
                 median_depth = splat_depth;
-                thread_active = aperture_pixels > 0.0f;
+                thread_active = atmosphere || aperture_pixels > 0.0f;
             }
             curr_pixel_state = float4(color, transmittance);
-            if (transmittance < 0.0001f && aperture_pixels <= 0.0f) {
+            if (transmittance < 0.0001f && (aperture_pixels <= 0.0f || (atmosphere && behind.state.a < 0.0001f))) {
                 thread_active = false;
                 continue;
             }
@@ -240,11 +245,12 @@ bool depth_intersects_pixels(Splat_2D_AlphaBlend g, uint2 origin, uint2 maximum,
     const uint sample_tile = (output_pixel.y / HIGS_DEPTH_SAMPLE_TILE_SIZE) *
                              ((uniforms.image_width + HIGS_DEPTH_SAMPLE_TILE_SIZE - 1u) / HIGS_DEPTH_SAMPLE_TILE_SIZE) +
                              output_pixel.x / HIGS_DEPTH_SAMPLE_TILE_SIZE;
+    const bool atmosphere = uniforms.haze_strength > 0.0f;
     const bool exact_depth_enabled = (uniforms.mip_filter & 2u) != 0u;
     bool exact_depth = exact_depth_enabled;
     if (is_inside && (uniforms.mip_filter & 8u) != 0u)
         exact_depth = exact_depth && (exact_depth_sample_mask[sample_tile / 32u] & (1u << (sample_tile % 32u))) != 0u;
-    if (!is_inside && !exact_depth)
+    if (!is_inside && !exact_depth && !atmosphere)
         return;
 
     const uint macro_tile_idx =
@@ -295,12 +301,15 @@ bool depth_intersects_pixels(Splat_2D_AlphaBlend g, uint2 origin, uint2 maximum,
     const uint wave_walk_begin = max(batch_begin, uniforms.wave_base);
     const uint wave_walk_end = min(batch_end, uniforms.wave_base + HIGS_RASTER_WAVE_BATCHES);
 
-    if (exact_depth_enabled && wave_walk_begin < wave_walk_end) {
+    if ((exact_depth_enabled || atmosphere) && wave_walk_begin < wave_walk_end) {
+        AtmosphereRay column = splatAtmosphere(uniforms, float2(output_pixel) +
+                                              float2(uniforms.render_origin_x, uniforms.render_origin_y));
         const uint macro_begin = uint(max(macro_ranges[macro_tile_idx], 0));
         const uint macro_end = uint(max(macro_ranges[macro_tile_idx + 1u], int32_t(macro_begin)));
 
-        float4 replay_state = float4(0.0f, 0.0f, 0.0f, depth_transmittance);
-        bool replay_active = is_inside && exact_depth && (median_depth >= FAR_DEPTH || (peel && behind.state.a >= 0.0001f));
+        float4 replay_state = atmosphere ? curr_pixel_state : float4(0.0f, 0.0f, 0.0f, depth_transmittance);
+        bool replay_active = is_inside && ((atmosphere ? thread_active : (exact_depth && median_depth >= FAR_DEPTH)) ||
+                                           (peel && behind.state.a >= 0.0001f));
         for (uint depth_batch = wave_walk_begin; depth_batch < wave_walk_end; ++depth_batch) {
             if ((macro_batch_active_mask[depth_batch] & local_tile_mask) == 0u)
                 continue;
@@ -317,7 +326,11 @@ bool depth_intersects_pixels(Splat_2D_AlphaBlend g, uint2 origin, uint2 maximum,
 #endif
                          replay_state,
                          median_depth,
-                         replay_active, behind, peel ? uniforms.aperture_pixels : 0.0f, float(uniforms.image_height));
+                         replay_active, behind, peel ? uniforms.aperture_pixels : 0.0f, float(uniforms.image_height), column);
+        }
+        if (atmosphere) {
+            curr_pixel_state = replay_state;
+            thread_active = false;
         }
         depth_transmittance = replay_state.a;
     }

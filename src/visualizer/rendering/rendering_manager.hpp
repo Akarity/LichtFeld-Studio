@@ -317,6 +317,7 @@ namespace lfs::vis {
         [[nodiscard]] bool apertureEnabled() const { return aperture_enabled_; }
         [[nodiscard]] glm::vec4 viewportHaze() const { return viewport_haze_; }
         [[nodiscard]] glm::vec4 hazeProfile() const { return haze_profile_; }
+        [[nodiscard]] glm::vec4 hazeShape() const { return haze_shape_; }
         // Re-arms a parked passive training refresh once its render can claim the arena.
         void pollParkedArenaRetry();
         [[nodiscard]] bool hasParkedArenaRetry() const { return parked_arena_retry_ != 0; }
@@ -1100,7 +1101,8 @@ namespace lfs::vis {
         bool aperture_enabled_ = false;
         glm::vec4 viewport_haze_{0.0f};
         glm::vec4 haze_profile_{0.0f};
-        float haze_phase_ = 0.0f;
+        glm::vec4 haze_shape_{0.0f};
+        glm::dvec2 haze_drift_{0.0};
         std::chrono::steady_clock::time_point haze_tick_{};
         glm::mat3 last_navigation_rotation_{1.0f};
         glm::vec3 last_navigation_translation_{0.0f};

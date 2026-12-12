@@ -29,6 +29,7 @@ layout(set = 0, binding = 0) uniform LightUbo {
     vec4 depth_view; // x = enabled, y = near, z = far, w = grayscale
     vec4 haze;
     vec4 haze_profile;
+    vec4 haze_shape;
     mat4 view;
     mat4 projection;
 } u_light;
@@ -208,7 +209,13 @@ void main() {
     }
 
     if (u_light.haze.w > 0.0) {
-        color = applyAtmosphere(color, inWorldPos - u_light.camera_pos.xyz, u_light.haze, u_light.haze_profile);
+        vec3 delta = inWorldPos - u_light.camera_pos.xyz;
+        float rangeToSurface = length(delta);
+        // Match the splat push constants even at the smallest bank size.
+        vec3 shape = roundEven(u_light.haze_shape.xyz * 255.0) / 255.0;
+        AtmosphereRay column = atmosphereRay(u_light.camera_pos.xyz, delta / max(rangeToSurface, 1e-6),
+                                             u_light.haze, u_light.haze_profile, shape);
+        color = applyAtmosphere(vec4(color, 1.0), rangeToSurface, column).rgb;
     }
     outColor = vec4(color, albedo.a);
 #ifdef LFS_MESH_LENS

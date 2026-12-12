@@ -25,6 +25,7 @@
 #endif
 
 import utils;
+#include "camera_atmosphere.inc"
 #include "reveal_stages.inc"
 #if LFS_CUSTOM_EFFECT
 #include "custom_effect_layout.inc"
@@ -473,6 +474,8 @@ void main(
   #endif
 #endif
 
+    AtmosphereRay column = splatAtmosphere(uniforms, float2(pix_coord) +
+                                          float2(uniforms.render_origin_x, uniforms.render_origin_y));
     const int shared_memory_rounds = ((tile_idx_end - tile_idx_start + TILE_SIZE - 1) / TILE_SIZE);
 
   #if LFS_RASTER_OVERLAYS
@@ -697,6 +700,8 @@ void main(
                 float4 gauss_rgba = float4(splat_rgb*alpha, alpha);
 
             #endif
+                if (uniforms.haze_strength > 0.0f)
+                    gauss_rgba = applyAtmosphere(gauss_rgba, splat_depth, column);
 
             #if LFS_RASTER_OVERLAYS
                 const uint sel_status = selection_status(
@@ -787,8 +792,13 @@ void main(
                     median_depth = splat_depth;
                 }
                 if (new_pixel_state.a < 0.0001f) {
-                    // This Splat never registred so we subtract it before we break.
-                    local_n_contrib--;
+                    // Preserve the established contributor count for backward replay.
+                    // In the atmosphere viewport the last splat can still cover a
+                    // significant fraction of the sky when it is nearly opaque.
+                    if (uniforms.haze_strength > 0.0f)
+                        curr_pixel_state = new_pixel_state;
+                    else
+                        local_n_contrib--;
                     primary_active = false;
                     if (peel && behind.state.a >= 0.0001f) continue;
                     thread_active = false;

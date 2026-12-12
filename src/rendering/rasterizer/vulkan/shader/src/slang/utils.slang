@@ -1262,7 +1262,7 @@ struct Uniforms {
     float aperture_pixels;
     float haze_strength;
     uint haze_color;
-    uint haze_padding;
+    uint haze_shape;
     float4 haze_profile;
 }
 

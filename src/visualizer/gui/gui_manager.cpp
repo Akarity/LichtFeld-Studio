@@ -6897,6 +6897,7 @@ namespace lfs::vis::gui {
             if (haze.w > 0.0f) {
                 params.environment.haze = haze;
                 params.environment.haze_profile = rendering.hazeProfile();
+                params.environment.haze_shape = rendering.hazeShape();
                 params.background_color = glm::mix(params.background_color, glm::vec3(haze), haze.w);
             }
             if (settings.chromatic_aberration_enabled) {

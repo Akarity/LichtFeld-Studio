@@ -133,7 +133,7 @@ PACK_STRUCT(struct VulkanGSRendererUniforms {
     // Keep projection push constants within 256 bytes.
     float haze_strength;
     uint32_t haze_color;
-    uint32_t haze_padding;
+    uint32_t haze_shape;
     float haze_profile[4];
 });
 static_assert(sizeof(VulkanGSRendererUniforms) == 256);

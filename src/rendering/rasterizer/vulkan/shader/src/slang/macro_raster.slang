@@ -276,6 +276,10 @@ void main(uint3 groupThreadID : SV_GroupThreadID,
         macro_batch_active_mask[macro_batch_idx] = shared_active_mask;
     }
 
+    // With atmosphere the exact per-pixel pass owns color as well as depth.
+    // Tile masks are still needed, but no partial colors will be consumed.
+    if (uniforms.haze_strength > 0.0f) return;
+
     // Phase 2: warps steal render tiles from the queue until it runs dry, so
     // no warp idles while early-saturating tiles finish ahead of dense ones.
     for (;;) {

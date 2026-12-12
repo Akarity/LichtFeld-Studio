@@ -38,6 +38,7 @@ namespace lfs::vis {
         bool orthographic = false;
         glm::vec4 haze{0.0f};
         glm::vec4 haze_profile{0.0f};
+        glm::vec4 haze_shape{0.0f};
     };
 
     // Combines visualizer camera rotation, Y-axis environment rotation, and visualizer->data world basis.

@@ -292,6 +292,7 @@ namespace lfs::rendering {
         float viewport_aperture_radius = 0.0f;
         glm::vec4 viewport_haze{0.0f};
         glm::vec4 haze_profile{0.0f};
+        glm::vec4 haze_shape{0.0f};
         // Optional row-major bitset of 4x4 pixel regions (rounded up at edges).
         // Empty requests exact depth everywhere.
         std::vector<uint32_t> exact_depth_sample_mask{};

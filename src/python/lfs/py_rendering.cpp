@@ -871,6 +871,9 @@ namespace lfs::python {
         add_float(&Proxy::haze_visibility, "haze_visibility", "Range", "Distance beyond the start to reach 98% of the effect in scene units", 20.0, 0.01, 100000.0);
         add_float(&Proxy::haze_start, "haze_start", "Start distance", "Clear distance from the camera in scene units", 0.0, 0.0, 100000.0);
         add_float(&Proxy::haze_variation, "haze_variation", "Variation", "Spatial variation of atmospheric density in percent", 30.0, 0.0, 100.0);
+        add_float(&Proxy::haze_scale, "haze_scale", "Bank scale", "Size of cloud banks relative to the atmosphere range, in percent", 100.0, 25.0, 300.0);
+        add_float(&Proxy::haze_turbulence, "haze_turbulence", "Turbulence", "Detail and deformation of cloud banks in percent", 45.0, 0.0, 100.0);
+        add_float(&Proxy::haze_direction, "haze_direction", "Wind direction", "Wind angle in degrees in the world XZ plane", 0.0, 0.0, 360.0);
         add_float(&Proxy::haze_speed, "haze_speed", "Drift speed", "Relative motion speed in percent, zero for still air", 0.0, 0.0, 100.0);
         add_color3(&Proxy::haze_color, "haze_color", "Atmosphere color", "Scattered light color", {0.78f, 0.80f, 0.82f});
         add_bool(&Proxy::chromatic_aberration_enabled, "chromatic_aberration_enabled", "Chromatic Aberration", "Simulate lateral chromatic aberration", false);

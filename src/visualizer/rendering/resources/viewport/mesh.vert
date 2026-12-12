@@ -19,6 +19,7 @@ layout(set = 0, binding = 0) uniform LightUbo {
     vec4 depth_view;
     vec4 haze;
     vec4 haze_profile;
+    vec4 haze_shape;
     mat4 view;
     mat4 projection;
 } u_light;

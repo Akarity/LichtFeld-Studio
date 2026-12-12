@@ -9550,6 +9550,7 @@ namespace lfs::vis {
                           output_slot == OutputSlot::Main;
         uniforms.haze_strength = request.viewport_haze.w;
         uniforms.haze_color = glm::packUnorm4x8(request.viewport_haze);
+        uniforms.haze_shape = glm::packUnorm4x8(request.haze_shape);
         std::memcpy(uniforms.haze_profile, &request.haze_profile, sizeof(uniforms.haze_profile));
         if (peel)
             uniforms.aperture_pixels = uniforms.fy * request.viewport_aperture_radius;

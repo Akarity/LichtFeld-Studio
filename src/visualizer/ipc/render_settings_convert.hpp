@@ -27,6 +27,9 @@ namespace lfs::vis {
         p.haze_visibility = s.haze_visibility;
         p.haze_start = s.haze_start;
         p.haze_variation = s.haze_variation;
+        p.haze_scale = s.haze_scale;
+        p.haze_turbulence = s.haze_turbulence;
+        p.haze_direction = s.haze_direction;
         p.haze_speed = s.haze_speed;
         p.haze_color = detail::to_array(s.haze_color);
         p.chromatic_reverse = s.chromatic_reverse;
@@ -155,6 +158,9 @@ namespace lfs::vis {
         s.haze_visibility = p.haze_visibility;
         s.haze_start = p.haze_start;
         s.haze_variation = p.haze_variation;
+        s.haze_scale = p.haze_scale;
+        s.haze_turbulence = p.haze_turbulence;
+        s.haze_direction = p.haze_direction;
         s.haze_speed = p.haze_speed;
         s.haze_color = detail::to_vec3(p.haze_color);
         s.chromatic_reverse = p.chromatic_reverse;

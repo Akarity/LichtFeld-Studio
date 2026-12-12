@@ -103,10 +103,11 @@ namespace lfs::vis {
             float depth_view[4];     // x = enabled, y = near, z = far, w = grayscale
             float haze[4];
             float haze_profile[4];
+            float haze_shape[4];
             float view[16];
             float projection[16];
         };
-        static_assert(sizeof(LightUbo) == 320, "LightUbo layout");
+        static_assert(sizeof(LightUbo) == 336, "LightUbo layout");
 
         struct MaterialUbo {
             float base_color[4];
@@ -2547,6 +2548,7 @@ namespace lfs::vis {
             ubo.depth_view[3] = params.depth_grayscale ? 1.0f : 0.0f;
             std::memcpy(ubo.haze, &params.haze, sizeof(ubo.haze));
             std::memcpy(ubo.haze_profile, &params.haze_profile, sizeof(ubo.haze_profile));
+            std::memcpy(ubo.haze_shape, &params.haze_shape, sizeof(ubo.haze_shape));
             const VulkanMeshViewportPanel* projection_state =
                 params.draw_group < params.panels.size() ? &params.panels[params.draw_group] : nullptr;
             const bool equirectangular = projection_state && projection_state->equirectangular;
