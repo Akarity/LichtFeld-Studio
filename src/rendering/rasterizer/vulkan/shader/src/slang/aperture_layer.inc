@@ -4,15 +4,15 @@
 #define LFS_APERTURE_LAYER_INC
 
 // Four interleaved back-layer color/transmittance words, then scalar planes.
-#define LFS_APERTURE_BACK_INV 4u
-#define LFS_APERTURE_FRONT_T 5u
-#define LFS_APERTURE_FRONT_INV 6u
+#define LFS_APERTURE_BACK_INV        4u
+#define LFS_APERTURE_FRONT_T         5u
+#define LFS_APERTURE_FRONT_INV       6u
 #define LFS_APERTURE_FRONT_PRECISION 7u
-#define LFS_APERTURE_WORDS 8u
+#define LFS_APERTURE_WORDS           8u
 
 #ifndef LFS_APERTURE_LAYOUT_ONLY
 float aperture_radius_limit(float height) {
-    return min(128.0f, 120.0f * height / 1080.0f);
+    return 120.0f * height / 1080.0f;
 }
 
 float aperture_limited_radius(float radius, float height) {
@@ -43,7 +43,7 @@ ApertureLayer empty_aperture_layer() {
 
 ApertureLayer load_aperture_layer(RWStructuredBuffer<float> data, uint offset, uint count, uint pixel) {
     uint i = offset + pixel * 4u;
-    ApertureLayer layer = {float4(data[i], data[i+1], data[i+2], data[i+3]), data[offset + LFS_APERTURE_BACK_INV * count + pixel],
+    ApertureLayer layer = {float4(data[i], data[i + 1], data[i + 2], data[i + 3]), data[offset + LFS_APERTURE_BACK_INV * count + pixel],
                            data[offset + LFS_APERTURE_FRONT_T * count + pixel], data[offset + LFS_APERTURE_FRONT_INV * count + pixel],
                            data[offset + LFS_APERTURE_FRONT_PRECISION * count + pixel]};
     return layer;
@@ -52,9 +52,9 @@ ApertureLayer load_aperture_layer(RWStructuredBuffer<float> data, uint offset, u
 void store_aperture_layer(RWStructuredBuffer<float> data, uint offset, uint count, uint pixel, ApertureLayer layer) {
     uint i = offset + pixel * 4u;
     data[i] = layer.state.x;
-    data[i+1] = layer.state.y;
-    data[i+2] = layer.state.z;
-    data[i+3] = layer.state.w;
+    data[i + 1] = layer.state.y;
+    data[i + 2] = layer.state.z;
+    data[i + 3] = layer.state.w;
     data[offset + LFS_APERTURE_BACK_INV * count + pixel] = layer.inverse_depth_sum;
     data[offset + LFS_APERTURE_FRONT_T * count + pixel] = layer.front_transmittance;
     data[offset + LFS_APERTURE_FRONT_INV * count + pixel] = layer.front_inverse_depth_sum;
@@ -62,7 +62,8 @@ void store_aperture_layer(RWStructuredBuffer<float> data, uint offset, uint coun
 }
 
 void blend_aperture_layer(inout ApertureLayer layer, float4 rgba, float z, float aperture_pixels, float image_height, float3 conic) {
-    if (z <= 0.0f || rgba.a <= 0.0f) return;
+    if (z <= 0.0f || rgba.a <= 0.0f)
+        return;
     float inv_z = 1.0f / z;
     float coverage = 1.0f - layer.front_transmittance;
     float front = coverage > 0.0f ? layer.front_inverse_depth_sum / coverage : inv_z;

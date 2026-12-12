@@ -643,6 +643,7 @@ namespace lfs::vis::project {
                 optional_field("focus_falloff", &RenderSettings::focus_falloff),
                 optional_field("autofocus", &RenderSettings::autofocus),
                 optional_field("autofocus_settle_time", &RenderSettings::autofocus_settle_time),
+                optional_field("dof_quality", &RenderSettings::dof_quality),
                 optional_field("show_focus_point", &RenderSettings::show_focus_point),
                 optional_field("focus_point_locked", &RenderSettings::focus_point_locked),
                 optional_vec3_field("focus_point", &RenderSettings::focus_point),
@@ -962,6 +963,21 @@ namespace lfs::vis::project {
         }
 
         RenderSettings settings = base;
+        // Older VIEW chapters have no lens settings. Never inherit a picked
+        // point, autofocus or lens calibration from the previously open scene.
+        const RenderSettings defaults{};
+        settings.depth_of_field = defaults.depth_of_field;
+        settings.focus_distance = defaults.focus_distance;
+        settings.focus_transition = defaults.focus_transition;
+        settings.focus_falloff = defaults.focus_falloff;
+        settings.autofocus = defaults.autofocus;
+        settings.autofocus_settle_time = defaults.autofocus_settle_time;
+        settings.show_focus_point = defaults.show_focus_point;
+        settings.focus_point_locked = defaults.focus_point_locked;
+        settings.focus_point = defaults.focus_point;
+        settings.aperture_radius = defaults.aperture_radius;
+        settings.lens_scene_units_per_meter = defaults.lens_scene_units_per_meter;
+        settings.dof_quality = defaults.dof_quality;
         // A restored project uses only its own saved projection override. In particular,
         // never carry an unsaved override from the project that was open previously.
         settings.raster_backend_before_equirectangular.reset();
@@ -973,6 +989,9 @@ namespace lfs::vis::project {
             !status) {
             return std::move(status).error();
         }
+        // Preserve the sampling rate of projects written with the preview toggle.
+        if (!json.contains("dof_quality") && !scalar<bool>(json, "dof_fast_preview").value_or(true))
+            settings.dof_quality = max_dof_quality;
         // Earlier outline projects shared the center-marker color. Preserve
         // their appearance while new projects save an independent color.
         if (!json.contains("selection_outline_color"))

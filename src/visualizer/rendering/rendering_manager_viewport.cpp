@@ -676,11 +676,7 @@ namespace lfs::vis {
         if (reference_height <= 0) {
             return 1.0f;
         }
-        // Use the actual viewport render resolution, including render scale.
-        // The caller's reference height covers exports before a frame is ready.
-        const int source_height = vulkan_viewport_image_size_.y > 0
-                                      ? vulkan_viewport_image_size_.y
-                                      : reference_height;
+        const int source_height = viewport_render_height_ > 0 ? viewport_render_height_ : reference_height;
         return static_cast<float>(target_height) / source_height;
     }
 
@@ -692,9 +688,7 @@ namespace lfs::vis {
         }
         // Orthographic intrinsics are pixels per world unit at the actual
         // viewport render resolution. Scale once to avoid double rounding.
-        const int source_height = vulkan_viewport_image_size_.y > 0
-                                      ? vulkan_viewport_image_size_.y
-                                      : reference_height;
+        const int source_height = viewport_render_height_ > 0 ? viewport_render_height_ : reference_height;
         return static_cast<float>(static_cast<double>(*scale) * target_height / source_height);
     }
 

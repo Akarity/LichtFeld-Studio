@@ -375,6 +375,11 @@ namespace lfs::vis {
         [[nodiscard]] GpuLodSelectionStatus gpuLodSelectionStatus() const;
 
     private:
+        [[nodiscard]] lfs::Result<RenderResult> renderFrame(
+            VulkanContext& context, const lfs::core::SplatData& splat_data,
+            const lfs::rendering::ViewportRenderRequest& request, bool force_input_upload,
+            OutputSlot output_slot, bool synchronize_input_upload, bool& aperture_failed);
+        std::optional<glm::ivec2> failed_aperture_size_;
         struct ComposePipeline;
         struct InputBindingResult {
             bool model_snapshot_changed = false;

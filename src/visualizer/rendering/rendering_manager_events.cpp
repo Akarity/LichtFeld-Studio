@@ -72,6 +72,10 @@ namespace lfs::vis {
         event_handlers_.subscribe<state::TrainingStarted>([this](const auto&) { handleTrainingStarted(); });
         event_handlers_.subscribe<state::TrainingCompleted>([this](const auto&) { handleTrainingCompleted(); });
         event_handlers_.subscribe<state::SceneLoaded>([this](const auto&) { handleSceneLoaded(); });
+        event_handlers_.subscribe<ui::AppearanceModelLoaded>([this](const auto&) {
+            viewportInterop().requestAperturePpispRetry();
+            markDirty(DirtyFlag::PPISP, lfs::vis::FrameReason::SettingsChange);
+        });
         event_handlers_.subscribe<state::SceneChanged>(
             [this](const auto& event) { handleSceneChanged(event.mutation_flags); });
         event_handlers_.subscribe<state::SceneCleared>([this](const auto&) { handleSceneCleared(); });
@@ -308,6 +312,7 @@ namespace lfs::vis {
 
     void RenderingManager::handleSceneLoaded() {
         LOG_DEBUG("Scene loaded, marking render dirty");
+        viewportInterop().requestAperturePpispRetry();
         markDirty(DirtyFlag::ALL, lfs::vis::FrameReason::SceneChange);
         invalidateCameraMetricsRequests(true);
         camera_interaction_service_.clearCurrentCamera();
@@ -361,6 +366,7 @@ namespace lfs::vis {
     }
 
     void RenderingManager::handleSceneCleared() {
+        viewportInterop().requestAperturePpispRetry();
         disableSelectionIsolation();
         releaseSceneRenderResources();
         invalidateCameraMetricsRequests(true);

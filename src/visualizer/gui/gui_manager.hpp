@@ -35,6 +35,7 @@
 #include "rendering/passes/vulkan_viewport_pass.hpp"
 #include "visualizer/app_store.hpp"
 #include "visualizer/gui/video_widget_interface.hpp"
+#include "window/vulkan_context.hpp"
 #include <bitset>
 
 #include <atomic>
@@ -64,6 +65,7 @@ namespace lfs::vis {
     class WindowInputDispatchTest;
     class SidebarInputDispatchTest;
     class VisualizerImpl;
+    class RenderingManager;
     class SequencerFrameDemandTest_PropagatesPlaybackStreamAndPreviewDemand_Test;
     class WindowManager;
     class VulkanImportErrorScope;
@@ -128,6 +130,8 @@ namespace lfs::vis {
             // scene image views) while the Vulkan context is still alive.
             void shutdownVulkanViewportPass();
             [[nodiscard]] bool render();
+            [[nodiscard]] float sampleFocusDepth(glm::vec2 uv) const;
+            [[nodiscard]] bool recordOffscreenViewport(VulkanContext& context, const VulkanContext::Frame& frame, int dof_quality);
             void updateInteractiveTransitions();
             [[nodiscard]] bool isInteractiveTransitionSettling() const;
             void syncVisiblePanelsBeforeSceneRender();
@@ -311,6 +315,9 @@ namespace lfs::vis {
             friend class lfs::vis::OrthographicZoomTest;
             [[nodiscard]] VulkanViewportPassParams buildVulkanViewportParams(VkExtent2D extent,
                                                                              std::size_t frame_slot) const;
+            [[nodiscard]] bool recordViewportInterop(VulkanContext& context, const VulkanContext::Frame& frame, RenderingManager& rendering);
+            void configureViewportAperture(VulkanViewportPassParams& params, const VulkanContext::Frame& frame, RenderingManager& rendering) const;
+            void bindViewportScene(VulkanViewportPassParams& params, std::size_t frame_slot, bool export_locked) const;
             void recordVulkanViewport(VkCommandBuffer command_buffer,
                                       VkExtent2D extent,
                                       const VulkanViewportPassParams& params);

@@ -25,7 +25,7 @@ namespace lfs::vis {
         SceneManager* scene_manager,
         const RenderSettings& settings,
         int camera_uid,
-        const lfs::core::Tensor* controller_reference = nullptr);
+        float* viewport_parameters = nullptr);
 
     enum class ExportPostProcessMode {
         Opaque,              // [H,W,3] in -> [H,W,3] out, PPISP only

@@ -9,6 +9,7 @@
 #include "core/tensor.hpp"
 #include "rendering/cuda_vulkan_interop.hpp"
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <glm/glm.hpp>
@@ -121,8 +122,11 @@ namespace lfs::vis {
                                        std::uint64_t generation,
                                        VkSemaphore completion_semaphore = VK_NULL_HANDLE,
                                        std::uint64_t completion_value = 0);
-        void setApertureBackground(std::shared_ptr<const lfs::core::Tensor> image,
-                                   glm::ivec2 size, std::uint64_t generation);
+        LFS_VIS_API void setAperturePpispParameters(std::shared_ptr<const lfs::core::Tensor> parameters,
+                                                    std::uint64_t generation);
+        [[nodiscard]] LFS_VIS_API bool supportsAperturePpisp() const;
+        LFS_VIS_API void requestAperturePpispRetry();
+        LFS_VIS_API void rearmAperturePpispIfRequested();
         void setExternalSceneImage(VkImage image,
                                    VkImageView image_view,
                                    VkImageLayout layout,
@@ -180,7 +184,7 @@ namespace lfs::vis {
         enum class ChannelId : std::uint8_t {
             Scene,
             SplitRight,
-            ApertureBackground,
+            AperturePpisp,
             DepthBlit,
         };
 
@@ -237,6 +241,7 @@ namespace lfs::vis {
 
         lfs::rendering::CudaVulkanUploadStream upload_stream_;
         bool upload_stream_init_attempted_ = false;
+        std::atomic<bool> aperture_ppisp_retry_requested_{false};
         VulkanContext* teardown_context_ = nullptr;
         bool shut_down_ = false;
 

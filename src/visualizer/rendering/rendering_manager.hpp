@@ -108,6 +108,7 @@ namespace lfs::vis {
             core::Uuid provisional_import_node;
             bool on_screen = false; // the viewer shows the frame, so its custom effects count as displayed
             bool aperture_allowed = false;
+            bool viewport_capture = false;
         };
 
         struct VulkanFrameResult {
@@ -310,7 +311,9 @@ namespace lfs::vis {
         // Seconds until an over-budget navigation render may run (camera at
         // rest); +inf when no settle is pending.
         [[nodiscard]] double secondsUntilCameraSettle() const;
-        [[nodiscard]] bool apertureAvailable() const { return aperture_available_; }
+        [[nodiscard]] bool apertureAvailable() const;
+        void setApertureMaterialsSupported(bool supported);
+        void setApertureResourcesSupported(bool supported) { aperture_resources_supported_ = supported; }
         [[nodiscard]] bool apertureEnabled() const { return aperture_enabled_; }
         // Re-arms a parked passive training refresh once its render can claim the arena.
         void pollParkedArenaRetry();
@@ -754,7 +757,8 @@ namespace lfs::vis {
             lfs::vis::VulkanEnvironmentParams environment;
             lfs::vis::VulkanDepthBlitParams depth_blit;
             bool aperture_depth_ready = false;
-            bool aperture_background_corrected = false;
+            bool aperture_ppisp_active = false;
+            VkImageView aperture_raw_splats = VK_NULL_HANDLE;
             VkImageView aperture_background = VK_NULL_HANDLE;
             VkImageView aperture_background_depth = VK_NULL_HANDLE;
             glm::ivec2 aperture_splat_size{0};
@@ -846,7 +850,7 @@ namespace lfs::vis {
 
         [[nodiscard]] ViewportInteropService& viewportInterop();
         [[nodiscard]] const ViewportInteropService& viewportInterop() const;
-        void prepareViewportInterop(VulkanContext& context);
+        void prepareViewportInterop(VulkanContext& context, bool viewport_capture = false);
         void bindViewportInteropParams(VulkanViewportPassParams& params,
                                        std::size_t frame_slot,
                                        bool export_locked);
@@ -1077,6 +1081,7 @@ namespace lfs::vis {
         std::optional<std::string> prepareImportRenderCheck(const RenderContext& context, const std::function<void()>& prepare_viewport);
         void noteImportRenderFrame(uint64_t scene_generation, std::string error = {});
         glm::ivec2 last_nonzero_viewport_size_{0, 0};
+        int viewport_render_height_ = 0;
         bool import_render_check_ = false;
         bool import_render_preparing_ = false;
         uint64_t import_render_generation_ = 0;
@@ -1087,6 +1092,9 @@ namespace lfs::vis {
         // Over-budget navigation: render when the camera has rested.
         bool camera_settle_pending_ = false;
         bool aperture_available_ = false;
+        bool aperture_materials_supported_ = true;
+        bool aperture_resources_supported_ = true;
+        bool aperture_requires_ppisp_ = false;
         bool aperture_enabled_ = false;
         glm::mat3 last_navigation_rotation_{1.0f};
         glm::vec3 last_navigation_translation_{0.0f};

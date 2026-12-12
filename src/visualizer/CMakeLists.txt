@@ -335,6 +335,7 @@ compile_shader(lfs_visualizer "${LFS_VIEWPORT_SHADER_SOURCE_DIR}/screen_quad.ver
 compile_shader(lfs_visualizer "${LFS_VIEWPORT_SHADER_SOURCE_DIR}/scene.frag" "${LFS_VIEWPORT_SHADER_BINARY_DIR}/scene.frag.spv.h" kSceneFragSpv)
 compile_shader(lfs_visualizer "${LFS_VIEWPORT_SHADER_SOURCE_DIR}/aperture_present.frag" "${LFS_VIEWPORT_SHADER_BINARY_DIR}/aperture_present.frag.spv.h" kAperturePresentFragSpv)
 compile_shader(lfs_visualizer "${LFS_VIEWPORT_SHADER_SOURCE_DIR}/aperture_preview.frag" "${LFS_VIEWPORT_SHADER_BINARY_DIR}/aperture_preview.frag.spv.h" kAperturePreviewFragSpv "${LFS_VIEWPORT_SHADER_SOURCE_DIR}/aperture_common.glsl"
+    "${PROJECT_SOURCE_DIR}/src/training/include/lfs/kernels/ppisp_response.inc"
     "${CMAKE_SOURCE_DIR}/src/rendering/rasterizer/vulkan/shader/src/slang/aperture_layer.inc")
 compile_shader(lfs_visualizer "${LFS_VIEWPORT_SHADER_SOURCE_DIR}/aperture_prefilter.frag" "${LFS_VIEWPORT_SHADER_BINARY_DIR}/aperture_prefilter.frag.spv.h" kAperturePrefilterFragSpv "${LFS_VIEWPORT_SHADER_SOURCE_DIR}/aperture_common.glsl"
     "${CMAKE_SOURCE_DIR}/src/rendering/rasterizer/vulkan/shader/src/slang/aperture_layer.inc")
@@ -357,6 +358,7 @@ compile_shader(lfs_visualizer "${LFS_VIEWPORT_SHADER_SOURCE_DIR}/mesh.vert" "${L
 compile_shader(lfs_visualizer "${LFS_VIEWPORT_SHADER_SOURCE_DIR}/mesh.geom" "${LFS_VIEWPORT_SHADER_BINARY_DIR}/mesh.geom.spv.h" kMeshGeomSpv)
 compile_shader(lfs_visualizer "${LFS_VIEWPORT_SHADER_SOURCE_DIR}/mesh.frag" "${LFS_VIEWPORT_SHADER_BINARY_DIR}/mesh.frag.spv.h" kMeshFragSpv "${LFS_VIEWPORT_SHADER_SOURCE_DIR}/mesh_material.glsl")
 compile_shader(lfs_visualizer "${LFS_VIEWPORT_SHADER_SOURCE_DIR}/mesh_lens.frag" "${LFS_VIEWPORT_SHADER_BINARY_DIR}/mesh_lens.frag.spv.h" kMeshLensFragSpv "${LFS_VIEWPORT_SHADER_SOURCE_DIR}/mesh_material.glsl")
+compile_shader(lfs_visualizer "${LFS_VIEWPORT_SHADER_SOURCE_DIR}/mesh_lens_depth.frag" "${LFS_VIEWPORT_SHADER_BINARY_DIR}/mesh_lens_depth.frag.spv.h" kMeshLensDepthFragSpv "${LFS_VIEWPORT_SHADER_SOURCE_DIR}/mesh_material.glsl")
 compile_shader(lfs_visualizer "${LFS_VIEWPORT_SHADER_SOURCE_DIR}/collision_overlay.vert" "${LFS_VIEWPORT_SHADER_BINARY_DIR}/collision_overlay.vert.spv.h" kCollisionOverlayVertSpv)
 compile_shader(lfs_visualizer "${LFS_VIEWPORT_SHADER_SOURCE_DIR}/collision_overlay.frag" "${LFS_VIEWPORT_SHADER_BINARY_DIR}/collision_overlay.frag.spv.h" kCollisionOverlayFragSpv "${LFS_EQUIRECT_PROJECTION_SHADER}")
 compile_shader(lfs_visualizer "${LFS_VIEWPORT_SHADER_SOURCE_DIR}/mesh_shadow.vert" "${LFS_VIEWPORT_SHADER_BINARY_DIR}/mesh_shadow.vert.spv.h" kMeshShadowVertSpv)

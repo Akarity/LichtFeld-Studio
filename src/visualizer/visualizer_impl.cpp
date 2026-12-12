@@ -64,6 +64,7 @@
 #include <SDL3/SDL_messagebox.h>
 #include <SDL3/SDL_video.h>
 #include <algorithm>
+#include <array>
 #include <bit>
 #include <cassert>
 #include <chrono>
@@ -255,6 +256,59 @@ namespace lfs::vis {
                 }
             }
             return transforms;
+        }
+
+        // Publish the image and its completion semaphore as a pair. An offscreen
+        // render can use another ring slot and projection than the displayed frame.
+        void publishViewportFrame(RenderingManager& rendering, const RenderingManager::VulkanFrameResult& vulkan_frame,
+                                  const bool mirror) {
+            auto& interop = rendering.viewportInterop();
+            // The mirrored eye has the headset's aspect ratio, not the viewport's.
+            interop.setSceneImageCropToFill(mirror);
+            if (vulkan_frame.external_image != VK_NULL_HANDLE) {
+                interop.setExternalSceneImage(vulkan_frame.external_image,
+                                              vulkan_frame.external_image_view,
+                                              vulkan_frame.external_image_layout,
+                                              vulkan_frame.size,
+                                              vulkan_frame.flip_y,
+                                              vulkan_frame.external_image_generation,
+                                              vulkan_frame.completion_semaphore,
+                                              vulkan_frame.completion_value,
+                                              vulkan_frame.alloc_size);
+            } else {
+                interop.setSceneImage(
+                    vulkan_frame.image,
+                    vulkan_frame.size,
+                    vulkan_frame.flip_y,
+                    vulkan_frame.split_left_image_generation != 0
+                        ? vulkan_frame.split_left_image_generation
+                        : vulkan_frame.image_generation,
+                    vulkan_frame.completion_semaphore,
+                    vulkan_frame.completion_value);
+            }
+            if (vulkan_frame.split_right_image) {
+                interop.setSplitRightImage(
+                    vulkan_frame.split_right_image,
+                    vulkan_frame.split_right_size,
+                    vulkan_frame.split_right_flip_y,
+                    vulkan_frame.split_right_image_generation);
+            } else {
+                interop.clearSplitRightImage();
+            }
+
+            // Splat depth -> R32_SFLOAT interop slot for the depth-blit pass.
+            const auto mesh_frame = rendering.getVulkanMeshFrame();
+            if (mesh_frame.depth_blit.depth && mesh_frame.depth_blit.depth->is_valid() &&
+                mesh_frame.depth_blit.depth->ndim() == 3 &&
+                mesh_frame.depth_blit.depth->size(0) == 1) {
+                const auto& d = *mesh_frame.depth_blit.depth;
+                interop.setDepthBlitImage(
+                    mesh_frame.depth_blit.depth,
+                    glm::ivec2(static_cast<int>(d.size(2)), static_cast<int>(d.size(1))),
+                    vulkan_frame.image_generation);
+            } else {
+                interop.clearDepthBlitImage();
+            }
         }
 
         void cancelRemainingWork(std::vector<Visualizer::WorkItem>& work,
@@ -1161,30 +1215,7 @@ namespace lfs::vis {
         });
         callback_cleanup_.add([] { vis::set_set_ortho_scale_callback(nullptr); });
 
-        const auto get_screen_positions = [this]() -> std::shared_ptr<lfs::core::Tensor> {
-            if (!scene_manager_) {
-                return nullptr;
-            }
-            const bool node_comparison =
-                rendering_manager_ && rendering_manager_->isNodeComparisonActive();
-            // Idle viewport-render polling must not concatenate a combined model
-            // just to decide whether screen positions exist. Selection tools still
-            // go through SelectionService.
-            if (!node_comparison &&
-                !hasRenderableGaussians(scene_manager_->getModelForRendering())) {
-                return nullptr;
-            }
-            if (const auto* tm = scene_manager_->getTrainerManager()) {
-                if (tm->isCompletionPending() ||
-                    tm->getState() == TrainingState::Stopping) {
-                    return nullptr;
-                }
-            }
-            auto* const selection_service = scene_manager_->getSelectionService();
-            return selection_service ? selection_service->getScreenPositions() : nullptr;
-        };
-
-        vis::set_viewport_render_callback([this, get_screen_positions]() -> std::optional<vis::ViewportRender> {
+        vis::set_viewport_render_callback([this]() -> std::optional<vis::ViewportRender> {
             if (!rendering_manager_)
                 return std::nullopt;
 
@@ -1192,11 +1223,11 @@ namespace lfs::vis {
             if (!image)
                 return std::nullopt;
 
-            return vis::ViewportRender{std::move(image), get_screen_positions()};
+            return vis::ViewportRender{std::move(image), viewportScreenPositions()};
         });
         callback_cleanup_.add([] { vis::set_viewport_render_callback(nullptr); });
 
-        vis::set_capture_viewport_render_callback([this, get_screen_positions]() -> std::optional<vis::ViewportRender> {
+        vis::set_capture_viewport_render_callback([this]() -> std::optional<vis::ViewportRender> {
             if (!isOnViewerThread()) {
                 LOG_ERROR(
                     "Viewport capture requested off the viewer thread; returning empty");
@@ -1233,7 +1264,7 @@ namespace lfs::vis {
             if (!image)
                 return std::nullopt;
 
-            return vis::ViewportRender{std::move(image), get_screen_positions()};
+            return vis::ViewportRender{std::move(image), viewportScreenPositions()};
         });
         callback_cleanup_.add([] { vis::set_capture_viewport_render_callback(nullptr); });
 
@@ -3111,10 +3142,11 @@ namespace lfs::vis {
             .scene_manager = scene_manager_.get(),
             .vulkan_context = window_manager_->getVulkanContext(),
             .on_screen = true,
-            .aperture_allowed = !vr_active_ && !hasActiveSceneCaptureJob()};
+            .aperture_allowed = !vr_active_};
 
         if (input_controller_ && input_controller_->focusPickPending() &&
-            (!context.aperture_allowed || !context.settings.depth_of_field || !rendering_manager_->apertureAvailable())) {
+            (!context.aperture_allowed || !context.settings.depth_of_field || context.settings.autofocus ||
+             !rendering_manager_->apertureAvailable())) {
             input_controller_->cancelFocusPick();
         }
 
@@ -3299,55 +3331,7 @@ namespace lfs::vis {
                 gui_manager_->commitUiVisibilityTransitionIfFrameReady(
                     vulkan_frame.matches_viewport_extent);
             }
-            {
-                auto& interop = rendering_manager_->viewportInterop();
-                // The mirrored eye has the headset's aspect ratio, not the viewport's.
-                interop.setSceneImageCropToFill(vr_active_);
-                if (vulkan_frame.external_image != VK_NULL_HANDLE) {
-                    interop.setExternalSceneImage(vulkan_frame.external_image,
-                                                  vulkan_frame.external_image_view,
-                                                  vulkan_frame.external_image_layout,
-                                                  vulkan_frame.size,
-                                                  vulkan_frame.flip_y,
-                                                  vulkan_frame.external_image_generation,
-                                                  vulkan_frame.completion_semaphore,
-                                                  vulkan_frame.completion_value,
-                                                  vulkan_frame.alloc_size);
-                } else {
-                    interop.setSceneImage(
-                        vulkan_frame.image,
-                        vulkan_frame.size,
-                        vulkan_frame.flip_y,
-                        vulkan_frame.split_left_image_generation != 0
-                            ? vulkan_frame.split_left_image_generation
-                            : vulkan_frame.image_generation,
-                        vulkan_frame.completion_semaphore,
-                        vulkan_frame.completion_value);
-                }
-                if (vulkan_frame.split_right_image) {
-                    interop.setSplitRightImage(
-                        vulkan_frame.split_right_image,
-                        vulkan_frame.split_right_size,
-                        vulkan_frame.split_right_flip_y,
-                        vulkan_frame.split_right_image_generation);
-                } else {
-                    interop.clearSplitRightImage();
-                }
-
-                // Splat depth -> R32_SFLOAT interop slot for the depth-blit pass.
-                const auto mesh_frame = rendering_manager_->getVulkanMeshFrame();
-                if (mesh_frame.depth_blit.depth && mesh_frame.depth_blit.depth->is_valid() &&
-                    mesh_frame.depth_blit.depth->ndim() == 3 &&
-                    mesh_frame.depth_blit.depth->size(0) == 1) {
-                    const auto& d = *mesh_frame.depth_blit.depth;
-                    interop.setDepthBlitImage(
-                        mesh_frame.depth_blit.depth,
-                        glm::ivec2(static_cast<int>(d.size(2)), static_cast<int>(d.size(1))),
-                        vulkan_frame.image_generation);
-                } else {
-                    interop.clearDepthBlitImage();
-                }
-            }
+            publishViewportFrame(*rendering_manager_, vulkan_frame, vr_active_);
         } else if (interactive_transition_settling) {
             LOG_DEBUG("Skipping Vulkan viewport render during interactive transition settle: scene_dirty={}, gui_animation={}, input_event={}, render_work={}, store_dirty={}",
                       frame_demand.scene_dirty,
@@ -4569,6 +4553,176 @@ namespace lfs::vis {
             return false;
         wakeMainLoop();
         return true;
+    }
+
+    std::shared_ptr<lfs::core::Tensor> VisualizerImpl::viewportScreenPositions() const {
+        if (!scene_manager_) {
+            return nullptr;
+        }
+        const bool node_comparison =
+            rendering_manager_ && rendering_manager_->isNodeComparisonActive();
+        // Idle viewport-render polling must not concatenate a combined model
+        // just to decide whether screen positions exist. Selection tools still
+        // go through SelectionService.
+        if (!node_comparison &&
+            !hasRenderableGaussians(scene_manager_->getModelForRendering())) {
+            return nullptr;
+        }
+        if (const auto* tm = scene_manager_->getTrainerManager()) {
+            if (tm->isCompletionPending() ||
+                tm->getState() == TrainingState::Stopping) {
+                return nullptr;
+            }
+        }
+        auto* const selection_service = scene_manager_->getSelectionService();
+        return selection_service ? selection_service->getScreenPositions() : nullptr;
+    }
+
+    bool VisualizerImpl::canCaptureCompositedViewport() const {
+        const auto* context = window_manager_ ? window_manager_->getVulkanContext() : nullptr;
+        return context && context->supportsFrameReadback();
+    }
+
+    lfs::Result<VulkanContext::WindowCapture> VisualizerImpl::captureViewportRgba(const bool scene_before_overlays) {
+        if (!isOnViewerThread() || !rendering_manager_)
+            return visualizerFailure<VulkanContext::WindowCapture>(
+                lfs::ErrorCode::FailedPrecondition, "Viewport capture requires the active viewer thread", {}, "viewport");
+        const auto rect = rendering_manager_->framebufferViewportRect();
+        if (!rect.valid())
+            return visualizerFailure<VulkanContext::WindowCapture>(
+                lfs::ErrorCode::Unavailable, "No rendered viewport image is available yet", {}, "viewport");
+
+        auto* const vulkan_context = window_manager_ ? window_manager_->getVulkanContext() : nullptr;
+        if (!vulkan_context)
+            return visualizerFailure<VulkanContext::WindowCapture>(
+                lfs::ErrorCode::Unavailable, "Viewport capture requires a Vulkan window", {}, "viewport");
+
+        auto capture = vulkan_context->captureAndEndActiveFrameRgba(scene_before_overlays);
+        if (!capture)
+            return visualizerFailure<VulkanContext::WindowCapture>(
+                lfs::ErrorCode::Unavailable, capture.error(), {}, "viewport");
+
+        const int left = std::clamp(rect.top_left.x, 0, capture->width);
+        const int top = std::clamp(rect.top_left.y, 0, capture->height);
+        const int right = std::clamp(left + rect.size.x, left, capture->width);
+        const int bottom = std::clamp(top + rect.size.y, top, capture->height);
+        const int crop_width = right - left;
+        const int crop_height = bottom - top;
+        if (crop_width <= 0 || crop_height <= 0)
+            return visualizerFailure<VulkanContext::WindowCapture>(
+                lfs::ErrorCode::FailedPrecondition, "Viewport region lies outside the captured window", {}, "viewport");
+
+        constexpr int kChannels = 4;
+        std::vector<std::uint8_t> cropped(
+            static_cast<std::size_t>(crop_width) * crop_height * kChannels);
+        for (int row = 0; row < crop_height; ++row) {
+            const auto src = (static_cast<std::size_t>(top + row) * capture->width + left) * kChannels;
+            const auto dst = static_cast<std::size_t>(row) * crop_width * kChannels;
+            std::copy_n(capture->rgba.begin() + static_cast<std::ptrdiff_t>(src),
+                        static_cast<std::size_t>(crop_width) * kChannels,
+                        cropped.begin() + static_cast<std::ptrdiff_t>(dst));
+        }
+
+        return VulkanContext::WindowCapture{crop_width, crop_height, std::move(cropped)};
+    }
+
+    std::optional<ViewportRender> VisualizerImpl::captureCompositedViewportRender(glm::ivec2 size, const int dof_supersampling) {
+        if (!isOnViewerThread() || !rendering_manager_ || !window_manager_ || !gui_manager_)
+            return std::nullopt;
+        auto* const context = window_manager_->getVulkanContext();
+        if (!context || context->hasActiveFrame())
+            return std::nullopt;
+        const auto native = rendering_manager_->framebufferViewportRect().size;
+        const bool current_size = size.x <= 0 || size.y <= 0;
+        if (current_size)
+            size = native;
+        if (size.x <= 0 || size.y <= 0)
+            return std::nullopt;
+
+        const auto settings = rendering_manager_->getSettings();
+        if (dof_supersampling < 1 || dof_supersampling > 4)
+            throw std::invalid_argument("dof_supersampling must be between 1 and 4");
+        if (dof_supersampling > 1 &&
+            (!settings.depth_of_field || settings.aperture_radius <= 0.0f || !rendering_manager_->apertureAvailable()))
+            throw std::invalid_argument("Supersampling requires active viewport depth of field");
+        VkPhysicalDeviceProperties properties{};
+        vkGetPhysicalDeviceProperties(context->physicalDevice(), &properties);
+        if (static_cast<std::uint64_t>(std::max(size.x, size.y)) * static_cast<unsigned>(dof_supersampling) > properties.limits.maxImageDimension2D)
+            throw std::runtime_error("Requested viewport size exceeds the Vulkan image dimension limit");
+
+        // Change only this offscreen request. The lens uses the enlarged pixel
+        // focal length and the same projection, focus and physical aperture.
+        const auto render_size = size * dof_supersampling;
+        auto viewport = viewport_;
+        viewport.windowSize = render_size;
+        viewport.frameBufferSize = render_size;
+        const VkExtent2D extent{static_cast<std::uint32_t>(render_size.x), static_cast<std::uint32_t>(render_size.y)};
+        const RenderingManager::RenderContext request{
+            .viewport = viewport,
+            .settings = settings,
+            .screen_size_px = render_size,
+            .scene_manager = scene_manager_.get(),
+            .vulkan_context = context,
+            .deterministic_export = true,
+            .aperture_allowed = !vr_active_,
+            .viewport_capture = true};
+        rendering_manager_->markDirty(DirtyFlag::ALL, FrameReason::AsyncCompletion);
+        const auto output = rendering_manager_->renderVulkanFrame(request);
+        rendering_manager_->markDirty(DirtyFlag::ALL, FrameReason::AsyncCompletion);
+        if (!output.rendered)
+            return std::nullopt;
+        publishViewportFrame(*rendering_manager_, output, false);
+        rendering_manager_->prepareViewportInterop(*context, true);
+        VkClearValue clear{};
+        clear.color.float32[3] = 1.0f;
+        VulkanContext::Frame frame{};
+        if (!context->beginOffscreenFrame(extent, clear, frame))
+            throw std::runtime_error(context->lastError());
+
+        VulkanContext::WindowCapture capture;
+        try {
+            const int quality = dof_supersampling > 1 ? max_dof_quality : settings.dof_quality;
+            if (!gui_manager_->recordOffscreenViewport(*context, frame, quality))
+                throw std::runtime_error("Unable to compose the offscreen viewport");
+            auto pixels = context->captureAndEndActiveFrameRgba();
+            if (!pixels)
+                throw std::runtime_error(pixels.error());
+            capture = std::move(*pixels);
+        } catch (...) {
+            context->discardOffscreenFrame();
+            throw;
+        }
+
+        if (capture.width != render_size.x || capture.height != render_size.y)
+            throw std::runtime_error("Unexpected offscreen viewport dimensions");
+        auto image = lfs::core::Tensor::empty(
+            {static_cast<std::size_t>(size.y), static_cast<std::size_t>(size.x), 3},
+            lfs::core::Device::CPU, lfs::core::DataType::Float32);
+        auto* rgb = image.ptr<float>();
+        // Average the exact integer footprint during RGBA readback conversion.
+        // No full-resolution float copy or resampling of the displayed view.
+        const auto factor = static_cast<std::size_t>(dof_supersampling);
+        const auto stride = static_cast<std::size_t>(capture.width) * 4;
+        const auto samples = static_cast<unsigned>(factor * factor);
+        for (std::size_t y = 0; y < static_cast<std::size_t>(size.y); ++y) {
+            for (std::size_t x = 0; x < static_cast<std::size_t>(size.x); ++x) {
+                const auto* source = capture.rgba.data() + (y * stride + x * 4) * factor;
+                if (factor == 1) {
+                    for (std::size_t c = 0; c < 3; ++c)
+                        *rgb++ = source[c] / 255.0f;
+                    continue;
+                }
+                std::array<unsigned, 3> sum{};
+                for (std::size_t j = 0; j < factor; ++j)
+                    for (std::size_t i = 0; i < factor; ++i)
+                        for (std::size_t c = 0; c < sum.size(); ++c)
+                            sum[c] += source[j * stride + i * 4 + c];
+                for (const auto value : sum)
+                    *rgb++ = static_cast<float>((value + samples / 2) / samples) / 255.0f;
+            }
+        }
+        return ViewportRender{std::make_shared<lfs::core::Tensor>(std::move(image)),
+                              current_size ? viewportScreenPositions() : nullptr};
     }
 
     void VisualizerImpl::completeSceneCaptureFrame(const bool frame_recorded) {

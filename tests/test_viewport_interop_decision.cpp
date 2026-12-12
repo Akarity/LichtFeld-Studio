@@ -5,6 +5,7 @@
 #include "rendering/passes/vulkan_viewport_pass.hpp"
 #include "rendering/viewport_interop_service.hpp"
 #include "window/vulkan_context.hpp"
+#include <lfs/kernels/ppisp_response.inc>
 
 #include <SDL3/SDL.h>
 #include <gtest/gtest.h>
@@ -229,8 +230,9 @@ namespace {
             interop->prepareFrame(*context, false);
         }
 
-        lfs::vis::VulkanViewportPassParams bind(bool export_locked = false) {
+        lfs::vis::VulkanViewportPassParams bind(bool export_locked = false, bool aperture_ppisp_active = false) {
             lfs::vis::VulkanViewportPassParams params{};
+            params.aperture_ppisp_active = aperture_ppisp_active;
             interop->bindViewportParams(params, context->currentFrameSlot(), export_locked, false);
             return params;
         }
@@ -243,6 +245,35 @@ namespace {
     };
 } // namespace
 
+TEST_F(ViewportInteropQueuedUpload, OffscreenCaptureUsesRequestedExtentWithoutResizingSwapchain) {
+    VkClearValue clear{};
+    clear.color.float32[0] = 1.0f;
+    clear.color.float32[3] = 1.0f;
+    lfs::vis::VulkanContext::Frame frame{};
+    ASSERT_TRUE(context->beginFrame(clear, frame)) << context->lastError();
+    const auto window_extent = frame.extent;
+    ASSERT_TRUE(context->endFrame()) << context->lastError();
+    EXPECT_FALSE(context->beginOffscreenFrame({0, 121}, clear, frame));
+    for (const auto extent : {VkExtent2D{121, 67}, VkExtent2D{67, 121}}) {
+        ASSERT_TRUE(context->beginOffscreenFrame(extent, clear, frame)) << context->lastError();
+        const auto capture = context->captureAndEndActiveFrameRgba();
+        ASSERT_TRUE(capture.has_value()) << capture.error();
+        ASSERT_EQ(capture->width, extent.width);
+        ASSERT_EQ(capture->height, extent.height);
+        ASSERT_EQ(capture->rgba.size(), std::size_t(extent.width) * extent.height * 4);
+        for (std::size_t pixel : {std::size_t{0}, capture->rgba.size() - 4}) {
+            EXPECT_EQ(capture->rgba[pixel], 255);
+            EXPECT_EQ(capture->rgba[pixel + 1], 0);
+            EXPECT_EQ(capture->rgba[pixel + 2], 0);
+            EXPECT_EQ(capture->rgba[pixel + 3], 255);
+        }
+    }
+    ASSERT_TRUE(context->beginFrame(clear, frame)) << context->lastError();
+    EXPECT_EQ(frame.extent.width, window_extent.width);
+    EXPECT_EQ(frame.extent.height, window_extent.height);
+    EXPECT_TRUE(context->endFrame()) << context->lastError();
+}
+
 TEST_F(ViewportInteropQueuedUpload, NewContentBindsBeforeFrameRecording) {
     queue(7);
     const auto queued = bind();
@@ -250,6 +281,33 @@ TEST_F(ViewportInteropQueuedUpload, NewContentBindsBeforeFrameRecording) {
     EXPECT_NE(queued.external_scene_image_view, VK_NULL_HANDLE);
     EXPECT_EQ(queued.external_scene_image_layout, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
     EXPECT_EQ(queued.external_scene_image_generation, 1u);
+}
+
+TEST_F(ViewportInteropQueuedUpload, SceneUploadSurvivesOptionalPpispFailureAndRecovery) {
+    // The CUDA surface rejects UInt8 for the R32_SFLOAT PPISP channel.
+    const auto parameters = [](const lfs::core::DataType type) {
+        return std::make_shared<lfs::core::Tensor>(lfs::core::Tensor::zeros(
+            {1, 1, LFS_PPISP_PARAMETER_COUNT}, lfs::core::Device::CUDA, type));
+    };
+    interop->setAperturePpispParameters(parameters(lfs::core::DataType::UInt8), 7);
+    ASSERT_NO_THROW(queue(7));
+    ASSERT_FALSE(interop->supportsAperturePpisp());
+    EXPECT_NE(bind().external_scene_image_view, VK_NULL_HANDLE);
+    EXPECT_EQ(bind(false, true).aperture_ppisp_parameters, VK_NULL_HANDLE);
+
+    interop->setAperturePpispParameters(nullptr, 0);
+    interop->setAperturePpispParameters(parameters(lfs::core::DataType::Float32), 8);
+    interop->rearmAperturePpispIfRequested();
+    queue(8);
+    EXPECT_FALSE(interop->supportsAperturePpisp());
+    EXPECT_EQ(bind(false, true).aperture_ppisp_parameters, VK_NULL_HANDLE);
+
+    interop->requestAperturePpispRetry();
+    interop->rearmAperturePpispIfRequested();
+    queue(9);
+    EXPECT_TRUE(interop->supportsAperturePpisp());
+    EXPECT_NE(bind().external_scene_image_view, VK_NULL_HANDLE);
+    EXPECT_NE(bind(false, true).aperture_ppisp_parameters, VK_NULL_HANDLE);
 }
 
 TEST_F(ViewportInteropQueuedUpload, NullCommandBufferDiscardsUnrecordedBinding) {

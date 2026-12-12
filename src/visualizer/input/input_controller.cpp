@@ -1027,7 +1027,7 @@ namespace lfs::vis {
                 focus_pick_pending_ = false;
             } else {
                 focus_pick_consumed_press_ = true;
-                const auto point = unprojectScreenPoint(x, y, std::numeric_limits<float>::quiet_NaN());
+                const auto point = unprojectScreenPoint(x, y, std::numeric_limits<float>::quiet_NaN(), true);
                 if (!Viewport::isValidWorldPosition(point))
                     return;
                 auto settings = rendering->getSettings();
@@ -4564,7 +4564,7 @@ namespace lfs::vis {
         }
     }
 
-    glm::vec3 InputController::unprojectScreenPoint(double x, double y, float fallback_distance) const {
+    glm::vec3 InputController::unprojectScreenPoint(double x, double y, float fallback_distance, const bool focus_pick) const {
         auto* const rendering = services().renderingOrNull();
         const auto interaction = rendering
                                      ? rendering->resolveViewerPanel(
@@ -4593,7 +4593,10 @@ namespace lfs::vis {
         const int sample_y = static_cast<int>(local_y);
         float depth = -1.0f;
         const bool wipe = rendering->isSplitWipeActive();
-        if (wipe) {
+        if (focus_pick) {
+            if (const auto* gui = services().guiOrNull())
+                depth = gui->sampleFocusDepth({local_x / interaction->width, local_y / interaction->height});
+        } else if (wipe) {
             // Wipe depth uses full viewport coordinates and one output slot per side.
             const glm::ivec2 rendered_size{interaction->render_width, interaction->render_height};
             const glm::ivec2 pixel{local_x * rendered_size.x / interaction->width,
@@ -4612,7 +4615,7 @@ namespace lfs::vis {
                     .panel = interaction->panel,
                 });
         }
-        if (depth <= 0.0f && !wipe) {
+        if (depth <= 0.0f && !wipe && !focus_pick) {
             depth = rendering->getDepthAtPixel(sample_x, sample_y, interaction->panel);
         }
 

@@ -25,6 +25,7 @@ namespace lfs::vis {
         p.autofocus = s.autofocus;
         p.autofocus_settle_time = s.autofocus_settle_time;
         p.show_focus_point = s.show_focus_point;
+        p.dof_quality = s.dof_quality;
         p.focus_point_locked = s.focus_point_locked;
         p.focus_point = detail::to_array(s.focus_point);
         p.aperture_radius = s.aperture_radius;
@@ -140,6 +141,7 @@ namespace lfs::vis {
         s.autofocus = p.autofocus;
         s.autofocus_settle_time = p.autofocus_settle_time;
         s.show_focus_point = p.show_focus_point;
+        s.dof_quality = p.dof_quality;
         // Focus selection belongs to the viewport picker and release operation.
         s.aperture_radius = p.aperture_radius;
         s.lens_scene_units_per_meter = p.lens_scene_units_per_meter;

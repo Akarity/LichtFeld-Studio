@@ -19,6 +19,17 @@ namespace lfs::vis {
         return f_stop > 0.0f ? reference_pupil_scale / f_stop : 0.0f;
     }
 
+    inline constexpr int default_dof_quality = 2;
+    inline constexpr int max_dof_quality = 4;
+    inline constexpr float max_aperture_fstop = 128.0f;
+    inline constexpr float min_aperture_radius = referenceRadiusFromFStop(max_aperture_fstop);
+    inline constexpr float max_aperture_radius = 1.0f;
+    inline constexpr float default_aperture_radius = referenceRadiusFromFStop(4.0f);
+
+    constexpr bool validApertureRadius(float radius) {
+        return radius >= min_aperture_radius && radius <= max_aperture_radius;
+    }
+
     constexpr float lensFocalLengthMm(float focal_y_pixels, float image_height, float fallback_mm) {
         return focal_y_pixels > 0.0f && image_height > 0.0f
                    ? rendering::SENSOR_HEIGHT_35MM * (focal_y_pixels / image_height)

@@ -17,6 +17,7 @@
 #include "diagnostics/vram_profiler.hpp"
 #include "gt_comparison_cache_utils.hpp"
 #include "io/pipelined_image_loader.hpp"
+#include "lfs/kernels/ppisp_response.inc"
 #include "model_renderability.hpp"
 #include "point_cloud_vulkan_renderer.hpp"
 #include "rendering/aperture_optics.hpp"
@@ -2112,7 +2113,7 @@ namespace lfs::vis {
 
         const auto framebuffer_region =
             resolveFramebufferViewportRegion(context.viewport, context.screen_size_px, context.viewport_region);
-        if (framebuffer_region.valid() && !context.preparing_import) {
+        if (framebuffer_region.valid() && !context.preparing_import && !context.viewport_capture) {
             // resolveFramebufferViewportRegion reports a GL bottom-left origin; window
             // readbacks are top-left, so store the flipped form callers actually crop with.
             framebuffer_viewport_rect_ = {
@@ -2138,7 +2139,7 @@ namespace lfs::vis {
                     .size = vulkan_viewport_image_size_,
                     .flip_y = vulkan_viewport_image_flip_y_};
         }
-        if (!context.preparing_import)
+        if (!context.preparing_import && !context.viewport_capture)
             last_nonzero_viewport_size_ = current_size;
         initialized_ = true;
 
@@ -2286,14 +2287,17 @@ namespace lfs::vis {
             isSplitWipeActive(),
             screen_viewport_pos,
             screen_viewport_size);
-        if (!context.preparing_import)
+        if (!context.preparing_import && !context.viewport_capture)
             viewport_interaction_context_.updatePickContext(interaction_panels);
 
-        const auto resize_result = frame_lifecycle_service_.handleViewportResize(current_size);
+        const auto resize_result = context.viewport_capture
+                                       ? ViewportFrameLifecycleService::ResizeResult{.require_immediate_output_resize = true}
+                                       : frame_lifecycle_service_.handleViewportResize(current_size);
         if (resize_result.dirty) {
             markDirty(resize_result.dirty, lfs::vis::FrameReason::SceneChange);
         }
-        const bool resize_deferring = !context.preparing_import && frame_lifecycle_service_.isResizeDeferring();
+        const bool resize_deferring = !context.preparing_import && !context.viewport_capture &&
+                                      frame_lifecycle_service_.isResizeDeferring();
         const auto requested_upscaler = sceneUpscalerBackendFromId(frame_settings.scene_upscaler)
                                             .value_or(SceneUpscalerBackend::Native);
         const auto reported_upscaler = sceneUpscalerRuntimeSelection();
@@ -2310,12 +2314,19 @@ namespace lfs::vis {
         }
         // Only unresolved viewer allocation failures lease a reduced preview.
         // Training allocation retries must not lower the viewer resolution.
-        if (lfs::core::MemoryPressureCoordinator::instance().pressure_active()) {
+        if (context.viewport_capture) {
+            scale = 1.0f;
+        } else if (lfs::core::MemoryPressureCoordinator::instance().pressure_active()) {
             scale = std::clamp(scale * 0.5f, 0.25f, 1.0f);
         }
         glm::ivec2 render_size(
             std::max(static_cast<int>(std::lround(static_cast<float>(current_size.x) * scale)), 1),
             std::max(static_cast<int>(std::lround(static_cast<float>(current_size.y) * scale)), 1));
+        // Offscreen captures publish into the same image slots, even at
+        // native size. Only a displayed view defines the optical pixel scale.
+        if (context.on_screen)
+            viewport_render_height_ = render_size.y;
+
         // Ground-truth comparison is a stable reference readout. Its preview
         // resolution follows only the viewport size and the base render scale;
         // scene reconstruction, interactive-resize, and memory-pressure
@@ -2605,10 +2616,10 @@ namespace lfs::vis {
 
         DirtyMask frame_dirty = dirty_mask_.exchange(0);
         const bool appearance_active = viewportAppearanceCorrectionActive(scene_manager, frame_settings);
-        const bool aperture_available = context.on_screen && context.aperture_allowed &&
-                                        context.vulkan_context && context.vulkan_context->canCopyActiveSceneColor() &&
+        const bool aperture_available = (context.on_screen || context.viewport_capture) && context.aperture_allowed &&
+                                        context.vulkan_context && (context.viewport_capture || context.vulkan_context->canCopyActiveSceneColor()) &&
                                         context.vulkan_context->canSampleSceneDepth() &&
-                                        !context.deterministic_export && !context.preparing_import && !is_training &&
+                                        !context.preparing_import && !is_training &&
                                         scene_manager && !scene_manager->hasDataset() &&
                                         !frame_settings.orthographic && !frame_settings.equirectangular &&
                                         !frame_settings.depth_view && !frame_settings.normal_view && !frame_settings.point_cloud_mode &&
@@ -2619,10 +2630,15 @@ namespace lfs::vis {
                                         frame_settings.transparency_mode == lfs::rendering::GaussianTransparencyMode::AlphaBlend &&
                                         !has_point_cloud &&
                                         (has_meshes || has_visible_gaussian_model);
-        const bool aperture_eligible = aperture_available && frame_settings.depth_of_field &&
+        if (context.on_screen)
+            viewportInterop().rearmAperturePpispIfRequested();
+        const bool ppisp_supported = !appearance_active || viewportInterop().supportsAperturePpisp();
+        const bool aperture_eligible = aperture_available && aperture_materials_supported_ && ppisp_supported &&
+                                       frame_settings.depth_of_field &&
                                        frame_settings.aperture_radius > 0.0f;
-        if (context.on_screen) {
+        if (context.on_screen || context.viewport_capture) {
             aperture_available_ = aperture_available;
+            aperture_requires_ppisp_ = appearance_active;
             aperture_enabled_ = aperture_eligible;
         }
         if (vksplat_viewport_renderer_) {
@@ -4801,6 +4817,14 @@ namespace lfs::vis {
         } else if (has_visible_gaussian_model && hasRenderableGaussians(model)) {
             auto request = buildViewportRenderRequest(frame_ctx, render_size);
             if (aperture_eligible) {
+                if (context.viewport_capture) {
+                    // Match normal still exports. Gaussian dilation is specified
+                    // in viewport pixels, even when supersampling the lens.
+                    const int reference_height = static_cast<int>(std::lround(
+                        static_cast<float>(framebuffer_viewport_rect_.size.y) *
+                        effectiveSceneRenderScale(frame_settings.render_scale, 1.0f, false)));
+                    request.frame_view.rasterization_scale = exportRasterizationScale(render_size.y, reference_height);
+                }
                 // The filter reads every pixel, unlike the frustum and picking
                 // paths which can restrict HiGS depth replay to selected tiles.
                 request.require_exact_depth = true;
@@ -5049,8 +5073,8 @@ namespace lfs::vis {
                         metadata.valid = true;
                         metadata.flip_y = render_result.flip_y;
 
-                        bool corrected_aperture_background = false;
-                        viewportInterop().setApertureBackground(nullptr, {}, 0);
+                        bool aperture_ppisp_active = false;
+                        viewportInterop().setAperturePpispParameters(nullptr, 0);
                         const auto publish_mesh_frame_for_vksplat = [&]() {
                             // VkSplat returns before the shared mesh-frame setup below.
                             // Republish here so overlays and mesh/environment passes see
@@ -5066,8 +5090,9 @@ namespace lfs::vis {
                                 populate_split_mesh_panels(mesh_frame);
                                 if (render_result.depth_image_view != VK_NULL_HANDLE) {
                                     mesh_frame.aperture_depth_ready = render_result.full_exact_depth &&
-                                                                      (!appearance_active || corrected_aperture_background);
-                                    mesh_frame.aperture_background_corrected = corrected_aperture_background;
+                                                                      (!appearance_active || aperture_ppisp_active);
+                                    mesh_frame.aperture_ppisp_active = aperture_ppisp_active;
+                                    mesh_frame.aperture_raw_splats = render_result.aperture_background ? render_result.image_view : VK_NULL_HANDLE;
                                     mesh_frame.aperture_background = render_result.aperture_background;
                                     mesh_frame.aperture_background_depth = render_result.aperture_background_depth;
                                     mesh_frame.aperture_splat_size = render_result.size;
@@ -5143,11 +5168,17 @@ namespace lfs::vis {
                                                    *context.vulkan_context,
                                                    VksplatViewportRenderer::OutputSlot::Main);
                             if (image && *image) {
+                                std::shared_ptr<core::Tensor> aperture_ppisp_parameters;
+                                if (render_result.aperture_background != VK_NULL_HANDLE) {
+                                    aperture_ppisp_parameters = std::make_shared<core::Tensor>(
+                                        core::Tensor::zeros({1, 1, LFS_PPISP_PARAMETER_COUNT}, core::Device::CUDA));
+                                }
                                 auto corrected_image = applyViewportAppearanceCorrection(
-                                    std::move(*image),
+                                    *image,
                                     scene_manager,
                                     frame_settings,
-                                    frame_ctx.current_camera_id);
+                                    frame_ctx.current_camera_id,
+                                    aperture_ppisp_parameters ? aperture_ppisp_parameters->ptr<float>() : nullptr);
                                 corrected_image = ensure_cuda_viewport_image(
                                     std::move(corrected_image),
                                     "VkSplat viewport PPISP correction");
@@ -5157,19 +5188,10 @@ namespace lfs::vis {
                                     if (vulkan_viewport_image_generation_ == 0) {
                                         ++vulkan_viewport_image_generation_;
                                     }
-                                    if (render_result.aperture_background != VK_NULL_HANDLE) {
-                                        corrected_aperture_background = true;
-                                        auto background = vksplat_viewport_renderer_->readOutputImageRgba(
-                                            *context.vulkan_context, VksplatViewportRenderer::OutputSlot::ApertureBackground);
-                                        if (background && *background && (*background)->is_valid()) {
-                                            auto corrected = applyViewportAppearanceCorrection(
-                                                *background, scene_manager, frame_settings, frame_ctx.current_camera_id,
-                                                (*image).get());
-                                            if (corrected && corrected->is_valid() && corrected->device() == lfs::core::Device::CUDA) {
-                                                viewportInterop().setApertureBackground(
-                                                    corrected, (render_result.size + 1) / 2, vulkan_viewport_image_generation_);
-                                            }
-                                        }
+                                    if (aperture_ppisp_parameters) {
+                                        viewportInterop().setAperturePpispParameters(
+                                            aperture_ppisp_parameters, vulkan_viewport_image_generation_);
+                                        aperture_ppisp_active = true;
                                     }
                                     vulkan_external_viewport_image_ = VK_NULL_HANDLE;
                                     vulkan_external_viewport_image_view_ = VK_NULL_HANDLE;
@@ -5239,8 +5261,15 @@ namespace lfs::vis {
 
                                     vulkan_viewport_coordinate_size_ = current_size;
                                     return {.image = vulkan_viewport_image_,
+                                            .external_image = vulkan_external_viewport_image_,
+                                            .external_image_view = vulkan_external_viewport_image_view_,
+                                            .external_image_layout = vulkan_external_viewport_image_layout_,
+                                            .external_image_generation = vulkan_external_viewport_image_generation_,
+                                            .completion_semaphore = aperture_ppisp_active ? render_result.completion_semaphore : VK_NULL_HANDLE,
+                                            .completion_value = aperture_ppisp_active ? render_result.completion_value : 0,
                                             .image_generation = vulkan_viewport_image_generation_,
                                             .size = vulkan_viewport_image_size_,
+                                            .alloc_size = vulkan_viewport_image_alloc_size_,
                                             .flip_y = vulkan_viewport_image_flip_y_,
                                             .matches_viewport_extent = true,
                                             .rendered = true};

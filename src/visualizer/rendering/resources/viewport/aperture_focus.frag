@@ -16,7 +16,7 @@ void main() {
     for (int y = -2; y <= 2; ++y) {
         for (int x = -2; x <= 2; ++x) {
             ivec2 pixel = clamp(pc.size / 2 + ivec2(x, y) * spacing, ivec2(0), pc.size - 1);
-            float ndc = texelFetch(sceneDepth, pc.origin + pixel, 0).r;
+            float ndc = focus_ndc(pixel);
             if (!(ndc >= 0.0 && ndc < 1.0))
                 continue;
             int i = count++;
@@ -44,6 +44,10 @@ void main() {
     // Integrate the elapsed interval using the target observed at its beginning.
     // After an idle viewport or a slow frame, the new measurement starts a pull
     // now instead of moving the lens retroactively during the gap.
+    // A cold lens has no previous exposure to integrate, including when
+    // the first frame is a single offscreen capture.
+    if (!tracking)
+        previous = vec3(target);
     float step_time = max(pc.focus_step, 0.0);
     float decay = exp(-step_time);
     vec2 offset = previous.xy - previous.z;

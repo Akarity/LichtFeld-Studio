@@ -5,6 +5,7 @@
 #pragma once
 
 #include "core/export.hpp"
+#include "rendering/aperture_optics.hpp"
 #include "rendering/scene_upscaler_registry.hpp"
 #include "rendering/screen_overlay_renderer.hpp"
 #include "vulkan_depth_blit_pass.hpp"
@@ -129,12 +130,16 @@ namespace lfs::vis {
         std::size_t frame_slot = 0;
         const VulkanContext::Frame* aperture_frame = nullptr;
         bool aperture_enabled = false;
+        std::uint64_t aperture_projection_generation = 0;
         bool aperture_depth_ready = false;
-        bool aperture_background_corrected = false;
+        bool aperture_ppisp_active = false;
+        VkImageView aperture_ppisp_parameters = VK_NULL_HANDLE;
+        VkImageView aperture_raw_splats = VK_NULL_HANDLE;
         VkImageView aperture_background = VK_NULL_HANDLE;
         VkImageView aperture_background_depth = VK_NULL_HANDLE;
         glm::ivec2 aperture_splat_size{0};
         bool autofocus = false;
+        int dof_quality = default_dof_quality;
         float autofocus_settle_time = 2.24f;
         float aperture_focus_distance = 1.0f;
         float aperture_radius = 0.0f;
@@ -244,14 +249,18 @@ namespace lfs::vis {
         VulkanViewportPass& operator=(const VulkanViewportPass&) = delete;
 
         [[nodiscard]] bool init(VulkanContext& context);
+        [[nodiscard]] bool supportsApertureMaterials(const VulkanViewportPassParams& params) const;
+        [[nodiscard]] float sampleFocusDepth(glm::vec2 uv, std::uint64_t projection_generation);
+        [[nodiscard]] bool prepareApertureFrame(VulkanViewportPassParams& params);
         void prepare(VulkanContext& context, const VulkanViewportPassParams& params);
         // Validation borrows the live mesh cache synchronously; only presentation
         // resources belong to the temporary pass. New uploads stay in the live cache.
         void prepareImport(VulkanContext& context, const VulkanViewportPassParams& params,
                            VulkanViewportPass* resident_mesh_resources = nullptr);
-        void record(VkCommandBuffer command_buffer,
+        bool record(VkCommandBuffer command_buffer,
                     VkExtent2D framebuffer_extent,
-                    const VulkanViewportPassParams& params);
+                    const VulkanViewportPassParams& params,
+                    bool scene_only = false);
         [[nodiscard]] SceneUpscalerSelection sceneUpscalerSelection() const;
         void discardImportMesh(uint64_t mesh_id);
         void shutdown();

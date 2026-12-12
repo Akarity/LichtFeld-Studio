@@ -2276,6 +2276,7 @@ namespace lfs::vis {
     }
 
     void VksplatViewportRenderer::releaseSceneResources() {
+        failed_aperture_size_.reset();
         std::lock_guard<std::mutex> readback_lock(readback_mutex_);
         if (!context_) {
             return;
@@ -8876,22 +8877,64 @@ namespace lfs::vis {
         const bool force_input_upload,
         const OutputSlot output_slot,
         const bool synchronize_input_upload) {
+        const auto size = request.frame_view.size;
+        const bool requested = request.viewport_aperture_radius > 0.0f && output_slot == OutputSlot::Main;
+        if (output_slot == OutputSlot::Main && failed_aperture_size_ && (!requested || *failed_aperture_size_ != size))
+            failed_aperture_size_.reset();
+        bool aperture_failed = false;
+        if (!requested || !failed_aperture_size_) {
+            auto result = renderFrame(context, splat_data, request, force_input_upload, output_slot,
+                                      synchronize_input_upload, aperture_failed);
+            if (result)
+                return std::move(*result);
+            if (!aperture_failed || context.rendererTerminalState() != RendererTerminalState::Running)
+                return std::unexpected(legacyErrorString(result.error()));
+            failed_aperture_size_ = size;
+            LOG_WARN("VkSplat depth of field unavailable at {}x{}: {}", size.x, size.y, legacyErrorString(result.error()));
+            releaseOutputSlot(OutputSlot::ApertureBackground, true);
+            releaseScratchOnIdle(false);
+        }
+        auto fallback = request;
+        fallback.viewport_aperture_radius = 0.0f;
+        auto result = renderFrame(context, splat_data, fallback, force_input_upload, output_slot,
+                                  synchronize_input_upload, aperture_failed);
+        if (!result)
+            return std::unexpected(legacyErrorString(result.error()));
+        return std::move(*result);
+    }
+
+    lfs::Result<VksplatViewportRenderer::RenderResult> VksplatViewportRenderer::renderFrame(
+        VulkanContext& context,
+        const lfs::core::SplatData& splat_data,
+        const lfs::rendering::ViewportRenderRequest& request,
+        const bool force_input_upload,
+        const OutputSlot output_slot,
+        const bool synchronize_input_upload,
+        bool& aperture_failed) {
+        const auto failure = [](std::string message) {
+            return lfs::make_error({
+                .code = lfs::ErrorCode::Unavailable,
+                .domain = lfs::ErrorDomain::Rendering,
+                .user_message = std::move(message),
+                .detection = LFS_SOURCE_SITE_CURRENT(),
+            });
+        };
         std::optional<PreparedDraw> custom_prepared;
         if (request.custom_effect) {
             auto prepared = prepare(context, splat_data, request, output_slot, synchronize_input_upload);
             if (!prepared)
-                return std::unexpected(prepared.error());
+                return failure(prepared.error());
             custom_prepared = *prepared;
         }
         const glm::ivec2 size = request.frame_view.size;
         if (size.x <= 0 || size.y <= 0) {
-            return std::unexpected("VkSplat received an invalid viewport size");
+            return failure("VkSplat received an invalid viewport size");
         }
         if (request.equirectangular && !request.gut) {
-            return std::unexpected("VkSplat equirectangular rendering requires the 3DGUT backend");
+            return failure("VkSplat equirectangular rendering requires the 3DGUT backend");
         }
         if (!context.externalMemoryInteropEnabled()) {
-            return std::unexpected("VkSplat forward path requires CUDA/Vulkan external-memory interop");
+            return failure("VkSplat forward path requires CUDA/Vulkan external-memory interop");
         }
         // Reconcile input-storage retirements on every exit (success, early
         // return, or exception) so a frame that never reached its submit can't
@@ -8903,11 +8946,11 @@ namespace lfs::vis {
 
         const int active_sh_degree = effectiveRenderShDegree(splat_data, request.sh_degree, request.scene.node_active_sh_degrees);
         if (auto ok = ensureInitialized(context); !ok) {
-            return std::unexpected(ok.error());
+            return failure(ok.error());
         }
         const auto completion_candidate = nextRenderCompletionValue("forward pass");
         if (!completion_candidate) {
-            return std::unexpected(legacyErrorString(completion_candidate.error()));
+            return completion_candidate.error();
         }
         const std::uint64_t completion_value = *completion_candidate;
         const lfs::core::CUDAStreamGuard stream_guard(render_stream_);
@@ -8919,7 +8962,7 @@ namespace lfs::vis {
         const std::size_t ring_slot =
             synchronize_input_upload ? acquireTrainingRingSlot() : acquireRingSlot();
         if (auto ok = waitForRingSlot(ring_slot, "render"); !ok) {
-            return std::unexpected(legacyErrorString(ok.error()));
+            return ok.error();
         }
         // From this point onward a failed render may have partially rewritten the
         // shared sort/raster state. Publish it for overlay reuse only after submit.
@@ -8946,12 +8989,12 @@ namespace lfs::vis {
         if (instance_stats) {
             if (instance_stats->count_overflow) {
                 buffers_.num_indices = 0;
-                return std::unexpected(
+                return failure(
                     "VkSplat tile-instance prefix sum overflowed signed 32-bit capacity");
             }
             buffers_.num_indices = instance_stats->raw_count;
             if (instance_stats->waves_needed > instance_stats->waves_armed) {
-                return std::unexpected(std::format(
+                return failure(std::format(
                     "VkSplat depth-wave budget exceeded: frame required {} waves of {} armed "
                     "(K={} instances/wave)",
                     instance_stats->waves_needed,
@@ -9165,7 +9208,7 @@ namespace lfs::vis {
                                                     splat_data,
                                                     active_sh_degree);
                 !ok) {
-                return std::unexpected(ok.error());
+                return failure(ok.error());
             }
             // Engine-published pages: release reservations / flip residency
             // before the tree-storage pass so page maps reach the GPU the same
@@ -9197,7 +9240,7 @@ namespace lfs::vis {
                 lod_sync_meta_pages_.push_back(upload.page);
             }
             if (auto ok = uploadLodPageInputs(splat_data, lod_page_uploads, ring_slot); !ok) {
-                return std::unexpected(ok.error());
+                return failure(ok.error());
             }
         } else {
             input_binding = prepareInputs(context,
@@ -9207,7 +9250,7 @@ namespace lfs::vis {
                                           active_sh_degree);
         }
         if (!input_binding) {
-            return std::unexpected(input_binding.error());
+            return failure(input_binding.error());
         }
         if (lod_request_active) {
             if (auto ok = ensureGpuLodTreeStorage(splat_data); !ok) {
@@ -9456,7 +9499,7 @@ namespace lfs::vis {
         if (prepare_custom) {
             auto ready = prepare_custom(prepared, request);
             if (!ready)
-                return std::unexpected(std::string(ready.error().user_message()));
+                return failure(std::string(ready.error().user_message()));
         }
         // Editing guides and deterministic captures retain their existing exact
         // alpha-blended behavior. This option changes transparency, not projection.
@@ -9605,14 +9648,14 @@ namespace lfs::vis {
                             shared_scratch_.block->device_ptr)) {
                         shared_scratch_.installed_in_training_arena = false;
                         shared_arena_guard.reset();
-                        return std::unexpected("VkSplat shared scratch training rasterizer arena is busy");
+                        return failure("VkSplat shared scratch training rasterizer arena is busy");
                     }
                     // Now that the render owns the arena frame (training is
                     // excluded), it is safe to re-import the block if training grew
                     // it in place since the last frame — the handle/size are stable.
                     if (auto rok = reimportSharedScratchIfGrown(context); !rok) {
                         shared_arena_guard.reset();
-                        return std::unexpected(rok.error());
+                        return failure(rok.error());
                     }
                     bindSharedScratchBuffers(active_splat_count, visible_capacity, higs_active,
                                              wave_capacity, image_width, image_height);
@@ -9628,15 +9671,18 @@ namespace lfs::vis {
                         context_->noteFailure(e);
                     shared_arena_guard.reset();
                     detachSharedScratchBuffers();
-                    return std::unexpected(std::format(
+                    if (const auto* typed = dynamic_cast<const lfs::Exception*>(&e))
+                        return lfs::Error{typed->error()}.with_context(shared_scratch_context(), LFS_SOURCE_SITE_CURRENT());
+                    LOG_DEBUG("VkSplat shared scratch activation failed: {}", e.what());
+                    return failure(std::format(
                         "VkSplat shared scratch activation failed: {}; reason={}",
                         shared_scratch_context(),
                         e.what()));
                 }
             } else {
-                return std::unexpected(std::format("{}; reason={}",
-                                                   shared_scratch_context(),
-                                                   ok.error()));
+                return failure(std::format("{}; reason={}",
+                                           shared_scratch_context(),
+                                           ok.error()));
             }
         }
 
@@ -9650,7 +9696,7 @@ namespace lfs::vis {
         if (custom.active) {
             auto tail = vksplat_overlay::buildCustomEffectTail(request, uniforms);
             if (!tail) {
-                return std::unexpected(legacyErrorString(tail.error()));
+                return tail.error();
             }
             custom_tail = std::move(*tail);
         }
@@ -9660,23 +9706,24 @@ namespace lfs::vis {
                 context, request, static_cast<std::size_t>(splat_data.size()), ring_slot, output_slot, custom_tail);
         }();
         if (!overlay_bindings) {
-            return std::unexpected(overlay_bindings.error());
+            return failure(overlay_bindings.error());
         }
         {
             LOG_TIMER("vksplat.render.ensureOutputImages");
+            if (auto ok = ensureOutputImages(context, size, output_slot, ring_slot); !ok)
+                return ok.error();
             {
                 constexpr auto slot = OutputSlot::ApertureBackground;
                 if (peel) {
-                    if (auto ok = ensureOutputImages(context, (size + 1) / 2, slot, ring_slot); !ok)
-                        return std::unexpected(legacyErrorString(ok.error()));
+                    if (auto ok = ensureOutputImages(context, (size + 1) / 2, slot, ring_slot); !ok) {
+                        aperture_failed = ok.error().code() == lfs::ErrorCode::ResourceExhausted;
+                        return ok.error();
+                    }
                 } else if (output_slot == OutputSlot::Main) {
                     const auto index = outputSlotIndex(slot);
                     if (ring_.slotAt(index, ring_.latestRingSlot(index)).image.view != VK_NULL_HANDLE)
                         releaseOutputSlot(slot, true);
                 }
-            }
-            if (auto ok = ensureOutputImages(context, size, output_slot, ring_slot); !ok) {
-                return std::unexpected(legacyErrorString(ok.error()));
             }
         }
 
@@ -10055,10 +10102,16 @@ namespace lfs::vis {
                     live_submit_callback_(completion_value);
                 }
             }
-            return std::unexpected(std::format("VkSplat forward pass failed: {}", e.what()));
+            LOG_DEBUG("VkSplat forward recording failed: {}", e.what());
+            const auto* typed = dynamic_cast<const lfs::Exception*>(&e);
+            aperture_failed = peel && typed && typed->error().code() == lfs::ErrorCode::ResourceExhausted &&
+                              !renderer_.wasTimelineSignalSubmitted(render_complete_timeline_, completion_value);
+            if (typed)
+                return typed->error();
+            return failure(std::format("VkSplat forward pass failed: {}", e.what()));
         }
         if (!renderer_.wasTimelineSignalSubmitted(render_complete_timeline_, completion_value)) {
-            return std::unexpected(std::format(
+            return failure(std::format(
                 "VkSplat forward pass completed recording without submitting its timeline signal "
                 "(timeline={:#x}, candidate_value={}, last_submitted_value={})",
                 vkHandleValue(render_complete_timeline_),
@@ -10082,7 +10135,7 @@ namespace lfs::vis {
         }
         logVramBreakdownIfChanged("render");
         if (!compose_status) {
-            return std::unexpected(legacyErrorString(compose_status.error()));
+            return compose_status.error();
         }
 
         commitStochasticFrame(stochastic_frame, output_slot);

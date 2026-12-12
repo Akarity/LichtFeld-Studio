@@ -1471,6 +1471,41 @@ namespace {
         EXPECT_TRUE(renderSettingsFromProjectJson(written));
     }
 
+    TEST(P5SessionChapterTest, LensQualityAndFocusBelongToTheRestoredView) {
+        lfs::vis::RenderSettings settings;
+        settings.depth_of_field = true;
+        settings.focus_point_locked = true;
+        settings.focus_point = {1.f, 2.f, 3.f};
+        settings.dof_quality = 3;
+        auto json = renderSettingsToProjectJson(settings);
+        EXPECT_FALSE(json.contains("dof_fast_preview"));
+        json["dof_fast_preview"] = false;
+        auto restored = renderSettingsFromProjectJson(json);
+        ASSERT_TRUE(restored);
+        EXPECT_EQ(restored->dof_quality, 3);
+        EXPECT_TRUE(restored->focus_point_locked);
+        EXPECT_EQ(restored->focus_point, settings.focus_point);
+
+        json.erase("dof_quality");
+        restored = renderSettingsFromProjectJson(json);
+        ASSERT_TRUE(restored);
+        EXPECT_EQ(restored->dof_quality, 4);
+        json["dof_fast_preview"] = true;
+        restored = renderSettingsFromProjectJson(json);
+        ASSERT_TRUE(restored);
+        EXPECT_EQ(restored->dof_quality, 2);
+
+        for (const auto* key : {"dof_fast_preview", "depth_of_field", "focus_point_locked", "focus_point", "autofocus"})
+            json.erase(key);
+        settings.autofocus = true;
+        restored = renderSettingsFromProjectJson(json, settings);
+        ASSERT_TRUE(restored);
+        EXPECT_FALSE(restored->depth_of_field);
+        EXPECT_FALSE(restored->focus_point_locked);
+        EXPECT_FALSE(restored->autofocus);
+        EXPECT_EQ(restored->dof_quality, 2);
+    }
+
     TEST(P5SessionChapterTest,
          GalleryColorSettingsPersistAndOldProjectsKeepTheirAppearance) {
         lfs::vis::RenderSettings settings;

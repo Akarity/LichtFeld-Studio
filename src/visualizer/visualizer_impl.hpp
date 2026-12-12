@@ -15,6 +15,7 @@
 #include "input/camera_animation_cadence.hpp"
 #include "input/input_controller.hpp"
 #include "internal/viewport.hpp"
+#include "ipc/view_context.hpp"
 #include "project/project_lifecycle.hpp"
 #include "project/session_state.hpp"
 #include "rendering/rendering.hpp"
@@ -25,6 +26,7 @@
 #include "training/training_progress_publisher.hpp"
 #include "visualizer/scene_capture_job_queue.hpp"
 #include "visualizer/visualizer.hpp"
+#include "window/vulkan_context.hpp"
 #include "window/window_manager.hpp"
 #include <atomic>
 #include <cassert>
@@ -100,6 +102,9 @@ namespace lfs::vis {
         bool pumpPostedWorkForProjectWrite() override;
         bool postRenderWork(WorkItem work);
         bool postSceneCaptureWork(WorkItem work);
+        [[nodiscard]] bool canCaptureCompositedViewport() const;
+        [[nodiscard]] lfs::Result<VulkanContext::WindowCapture> captureViewportRgba(bool scene_before_overlays);
+        [[nodiscard]] std::optional<ViewportRender> captureCompositedViewportRender(glm::ivec2 size = {}, int dof_supersampling = 1);
         [[nodiscard]] bool hasActiveSceneCaptureJob() const noexcept {
             return scene_capture_jobs_.hasActive();
         }
@@ -767,6 +772,7 @@ namespace lfs::vis {
         mutable std::mutex work_queue_mutex_;
         std::vector<WorkItem> work_queue_;
         std::vector<WorkItem> render_work_queue_;
+        [[nodiscard]] std::shared_ptr<lfs::core::Tensor> viewportScreenPositions() const;
         SceneCaptureJobQueue scene_capture_jobs_;
         std::thread::id viewer_thread_id_;
         bool accepting_work_ = true;

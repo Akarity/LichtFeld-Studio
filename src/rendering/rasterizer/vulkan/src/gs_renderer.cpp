@@ -1691,6 +1691,13 @@ void VulkanGSRenderer::executeLegacyDepthWaves(
     const size_t layer_pixels = size_t((uniforms.image_width + 1u) / 2u) * ((uniforms.image_height + 1u) / 2u);
     const size_t layer_words = uniforms.aperture_pixels > 0.0f ? LFS_APERTURE_WORDS * layer_pixels : 0u;
     const size_t auxiliary_words = std::max(alloc_pixels, (layer_words + 3u) & ~size_t{3});
+    if (layer_words > alloc_pixels && auxiliary_words > deviceInfo.maxStorageBufferRange / sizeof(float))
+        throw lfs::Exception(lfs::make_error({
+            .code = lfs::ErrorCode::ResourceExhausted,
+            .domain = lfs::ErrorDomain::Vulkan,
+            .detail = "Aperture depth-weight buffer exceeds maxStorageBufferRange",
+            .detection = LFS_SOURCE_SITE_CURRENT(),
+        }));
     auto& pixel_depth_weight = resize_scratch(buffers.pixel_depth_weight, auxiliary_words);
     auto& n_contributors = resize_scratch(buffers.n_contributors, alloc_pixels);
     if (raster_outline)
@@ -3117,6 +3124,13 @@ void VulkanGSRenderer::executeSortPrimitivesByDepthVisible(
                 {buffers.unsorted_gauss_idx().deviceBuffer, BufferUse::ComputeWrite},
                 {buffers.visible_count.deviceBuffer, BufferUse::ComputeRead},
             });
+        // Publish the restored pair together before the next radix sort.
+        // Its upsweep reads only keys; the downsweep consumes both arrays.
+        const DeclaredAccess restored[] = {
+            {.buffer = &buffers.unsorted_keys().deviceBuffer, .use = BufferUse::ComputeRead},
+            {.buffer = &buffers.unsorted_gauss_idx().deviceBuffer, .use = BufferUse::ComputeRead},
+        };
+        planTransfer(std::span{restored});
     }
 
     {
@@ -3339,7 +3353,15 @@ void VulkanGSRenderer::executeMacroDepthWaves(
     auto& pixel_state = resize_scratch(buffers.pixel_state, 4u * alloc_pixels);
     auto& pixel_depth = resize_scratch(buffers.pixel_depth, alloc_pixels);
     const size_t layer_pixels = size_t((uniforms.image_width + 1u) / 2u) * ((uniforms.image_height + 1u) / 2u);
-    auto& n_contributors = resize_scratch(buffers.n_contributors, alloc_pixels + (uniforms.aperture_pixels > 0.0f ? LFS_APERTURE_WORDS * layer_pixels : 0u));
+    const size_t layer_words = uniforms.aperture_pixels > 0.0f ? LFS_APERTURE_WORDS * layer_pixels : 0u;
+    if (layer_words != 0 && alloc_pixels + layer_words > deviceInfo.maxStorageBufferRange / sizeof(float))
+        throw lfs::Exception(lfs::make_error({
+            .code = lfs::ErrorCode::ResourceExhausted,
+            .domain = lfs::ErrorDomain::Vulkan,
+            .detail = "Aperture contributor buffer exceeds maxStorageBufferRange",
+            .detection = LFS_SOURCE_SITE_CURRENT(),
+        }));
+    auto& n_contributors = resize_scratch(buffers.n_contributors, alloc_pixels + layer_words);
 
     const _VulkanBuffer* depth_sample_mask = &pixel_depth;
     if (!exact_depth_sample_mask.empty()) {

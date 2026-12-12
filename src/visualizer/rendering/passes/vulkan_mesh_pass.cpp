@@ -35,6 +35,7 @@
 #include "viewport/mesh.geom.spv.h"
 #include "viewport/mesh.vert.spv.h"
 #include "viewport/mesh_lens.frag.spv.h"
+#include "viewport/mesh_lens_depth.frag.spv.h"
 #include "viewport/mesh_shadow.frag.spv.h"
 #include "viewport/mesh_shadow.vert.spv.h"
 #include "viewport/mesh_wireframe.frag.spv.h"
@@ -140,11 +141,15 @@ namespace lfs::vis {
         VkDescriptorSetLayout light_layout = VK_NULL_HANDLE;
         VkDescriptorSetLayout material_layout = VK_NULL_HANDLE;
         VkPipelineLayout pipeline_layout = VK_NULL_HANDLE;
+        VkDescriptorSetLayout lens_depth_layout = VK_NULL_HANDLE;
+        VkPipelineLayout lens_pipeline_layout = VK_NULL_HANDLE;
         VkPipeline pipeline_cull = VK_NULL_HANDLE;    // backface culling (default)
         VkPipeline pipeline_no_cull = VK_NULL_HANDLE; // double-sided / culling off
         VkPipeline pipeline_cull_blend = VK_NULL_HANDLE;
         VkPipeline pipeline_cull_lens = VK_NULL_HANDLE;
         VkPipeline pipeline_no_cull_lens = VK_NULL_HANDLE;
+        VkPipeline pipeline_cull_lens_nearest = VK_NULL_HANDLE;
+        VkPipeline pipeline_no_cull_lens_nearest = VK_NULL_HANDLE;
         VkPipeline pipeline_no_cull_blend = VK_NULL_HANDLE;
 
         VkPipelineLayout shadow_pipeline_layout = VK_NULL_HANDLE;
@@ -573,6 +578,8 @@ namespace lfs::vis {
             material_descriptor_pools.clear();
             for (VkPipeline* p : {&pipeline_cull,
                                   &pipeline_no_cull,
+                                  &pipeline_cull_lens_nearest,
+                                  &pipeline_no_cull_lens_nearest,
                                   &pipeline_cull_blend,
                                   &pipeline_cull_lens,
                                   &pipeline_no_cull_lens,
@@ -594,6 +601,14 @@ namespace lfs::vis {
             if (material_layout != VK_NULL_HANDLE) {
                 vkDestroyDescriptorSetLayout(device, material_layout, nullptr);
                 material_layout = VK_NULL_HANDLE;
+            }
+            if (lens_pipeline_layout != VK_NULL_HANDLE) {
+                vkDestroyPipelineLayout(device, lens_pipeline_layout, nullptr);
+                lens_pipeline_layout = VK_NULL_HANDLE;
+            }
+            if (lens_depth_layout != VK_NULL_HANDLE) {
+                vkDestroyDescriptorSetLayout(device, lens_depth_layout, nullptr);
+                lens_depth_layout = VK_NULL_HANDLE;
             }
             if (light_layout != VK_NULL_HANDLE) {
                 vkDestroyDescriptorSetLayout(device, light_layout, nullptr);
@@ -1575,7 +1590,7 @@ namespace lfs::vis {
             // viewport. That preserves normal CCW winding for back-face culling.
             const auto build = [&](VkCullModeFlags cull,
                                    const bool alpha_blend,
-                                   VkPipeline& out, const bool lens = false) -> bool {
+                                   VkPipeline& out, const MeshLensPass lens = MeshLensPass::None) -> bool {
                 depth.depthWriteEnable = alpha_blend ? VK_FALSE : VK_TRUE;
                 blend_attachment.blendEnable = alpha_blend ? VK_TRUE : VK_FALSE;
                 blend_attachment.srcColorBlendFactor = VK_BLEND_FACTOR_SRC_ALPHA;
@@ -1593,13 +1608,20 @@ namespace lfs::vis {
 
                 auto rendering = rendering_info;
                 auto color_blend = blend;
-                const std::array lens_formats{VK_FORMAT_R16G16B16A16_SFLOAT, VK_FORMAT_R16G16B16A16_SFLOAT};
-                const std::array lens_blends{blend_attachment, blend_attachment};
-                if (lens) {
+                const std::array lens_formats{VK_FORMAT_R16G16B16A16_SFLOAT, VK_FORMAT_R16G16B16A16_SFLOAT,
+                                              VK_FORMAT_R16G16B16A16_SFLOAT, VK_FORMAT_R16G16B16A16_SFLOAT};
+                const std::array lens_blends{blend_attachment, blend_attachment, blend_attachment, blend_attachment};
+                constexpr VkFormat nearest_format = VK_FORMAT_R32_SFLOAT;
+                auto nearest_blend = blend_attachment;
+                nearest_blend.colorBlendOp = VK_BLEND_OP_MIN;
+                if (lens == MeshLensPass::Layers) {
                     rendering.colorAttachmentCount = static_cast<uint32_t>(lens_formats.size());
                     rendering.pColorAttachmentFormats = lens_formats.data();
                     color_blend.attachmentCount = static_cast<uint32_t>(lens_blends.size());
                     color_blend.pAttachments = lens_blends.data();
+                } else if (lens == MeshLensPass::Nearest) {
+                    rendering.pColorAttachmentFormats = &nearest_format;
+                    color_blend.pAttachments = &nearest_blend;
                 }
                 VkGraphicsPipelineCreateInfo pipeline_info{};
                 pipeline_info.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
@@ -1614,7 +1636,7 @@ namespace lfs::vis {
                 pipeline_info.pDepthStencilState = &depth;
                 pipeline_info.pColorBlendState = &color_blend;
                 pipeline_info.pDynamicState = &dynamic;
-                pipeline_info.layout = pipeline_layout;
+                pipeline_info.layout = lens == MeshLensPass::Layers ? lens_pipeline_layout : pipeline_layout;
                 const VkResult result = vkCreateGraphicsPipelines(device,
                                                                   pipeline_cache,
                                                                   1,
@@ -1641,15 +1663,38 @@ namespace lfs::vis {
                             build(VK_CULL_MODE_BACK_BIT, true, pipeline_cull_blend) &&
                             build(VK_CULL_MODE_NONE, true, pipeline_no_cull_blend);
             if (ok) {
-                VkFormatProperties format{};
-                vkGetPhysicalDeviceFormatProperties(context->physicalDevice(), VK_FORMAT_R16G16B16A16_SFLOAT, &format);
-                if (format.optimalTilingFeatures & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BLEND_BIT) {
+                const auto supports_lens_format = [&](const VkFormat format) {
+                    VkFormatProperties properties{};
+                    vkGetPhysicalDeviceFormatProperties(context->physicalDevice(), format, &properties);
+                    constexpr auto required = VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BLEND_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT;
+                    return (properties.optimalTilingFeatures & required) == required;
+                };
+                if (context->vkCmdPushDescriptorSet() && supports_lens_format(VK_FORMAT_R16G16B16A16_SFLOAT) &&
+                    supports_lens_format(VK_FORMAT_R32_SFLOAT)) {
+                    const VkDescriptorSetLayoutBinding depth_binding{0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT};
+                    VkDescriptorSetLayoutCreateInfo descriptor_info{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
+                    descriptor_info.flags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR;
+                    descriptor_info.bindingCount = 1;
+                    descriptor_info.pBindings = &depth_binding;
+                    if (vkCreateDescriptorSetLayout(device, &descriptor_info, nullptr, &lens_depth_layout) == VK_SUCCESS) {
+                        const std::array lens_layouts{light_layout, material_layout, lens_depth_layout};
+                        layout_info.setLayoutCount = static_cast<uint32_t>(lens_layouts.size());
+                        layout_info.pSetLayouts = lens_layouts.data();
+                        const auto result = vkCreatePipelineLayout(device, &layout_info, nullptr, &lens_pipeline_layout);
+                        if (result != VK_SUCCESS) {
+                            lens_pipeline_layout = VK_NULL_HANDLE;
+                        }
+                    }
                     const auto lens_frag = createShaderModule(device, kMeshLensFragSpv, "Mesh lens");
-                    if (lens_frag) {
+                    const auto nearest_frag = createShaderModule(device, kMeshLensDepthFragSpv, "Mesh lens depth");
+                    if (lens_pipeline_layout && lens_frag && nearest_frag) {
                         stages[stage_count - 1].module = lens_frag;
-                        const bool lens_ok = build(VK_CULL_MODE_BACK_BIT, true, pipeline_cull_lens, true) &&
-                                             build(VK_CULL_MODE_NONE, true, pipeline_no_cull_lens, true);
-                        vkDestroyShaderModule(device, lens_frag, nullptr);
+                        const bool layers_ok = build(VK_CULL_MODE_BACK_BIT, true, pipeline_cull_lens, MeshLensPass::Layers) &&
+                                               build(VK_CULL_MODE_NONE, true, pipeline_no_cull_lens, MeshLensPass::Layers);
+                        stages[stage_count - 1].module = nearest_frag;
+                        const bool lens_ok = layers_ok &&
+                                             build(VK_CULL_MODE_BACK_BIT, true, pipeline_cull_lens_nearest, MeshLensPass::Nearest) &&
+                                             build(VK_CULL_MODE_NONE, true, pipeline_no_cull_lens_nearest, MeshLensPass::Nearest);
                         if (!lens_ok) {
                             if (pipeline_cull_lens)
                                 vkDestroyPipeline(device, std::exchange(pipeline_cull_lens, VK_NULL_HANDLE), nullptr);
@@ -1657,6 +1702,10 @@ namespace lfs::vis {
                                 vkDestroyPipeline(device, std::exchange(pipeline_no_cull_lens, VK_NULL_HANDLE), nullptr);
                         }
                     }
+                    if (lens_frag)
+                        vkDestroyShaderModule(device, lens_frag, nullptr);
+                    if (nearest_frag)
+                        vkDestroyShaderModule(device, nearest_frag, nullptr);
                 }
             }
             vkDestroyShaderModule(device, vert, nullptr);
@@ -3157,7 +3206,7 @@ namespace lfs::vis {
                         __FILE__,
                         __LINE__));
                 }
-                if (!params.lens_transparency_only) {
+                if (params.lens_pass == MeshLensPass::None) {
                     if (!writeLightUbo(draw,
                                        params,
                                        item,
@@ -3193,7 +3242,7 @@ namespace lfs::vis {
                     const std::size_t mat_idx = std::min(sm.material_index, gpu.materials.size() - 1);
                     const auto& mat = gpu.materials[mat_idx];
                     if (mat.descriptor == VK_NULL_HANDLE ||
-                        (params.lens_transparency_only && mat.alpha_mode != lfs::core::AlphaMode::Blend)) {
+                        (params.lens_pass != MeshLensPass::None && mat.alpha_mode != lfs::core::AlphaMode::Blend)) {
                         continue;
                     }
                     const VkPipeline main_pipeline = mat.alpha_mode == lfs::core::AlphaMode::Blend
@@ -3225,7 +3274,7 @@ namespace lfs::vis {
                 }
 
                 // Wireframe overlay drawn on top of the shaded mesh.
-                if (!params.lens_transparency_only && item.wireframe_overlay && !params.depth_view && wireframe_pipeline != VK_NULL_HANDLE) {
+                if (params.lens_pass == MeshLensPass::None && item.wireframe_overlay && !params.depth_view && wireframe_pipeline != VK_NULL_HANDLE) {
                     vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, wireframe_pipeline);
                     const float line_width = context->hasWideLines()
                                                  ? std::clamp(item.wireframe_width,
@@ -3257,6 +3306,16 @@ namespace lfs::vis {
                           }
                           return lhs.submesh_order < rhs.submesh_order;
                       });
+            const auto layout = params.lens_pass == MeshLensPass::Layers ? lens_pipeline_layout : pipeline_layout;
+            if (params.lens_pass == MeshLensPass::Layers && !transparent_draws.empty()) {
+                const VkDescriptorImageInfo image{params.lens_depth_sampler, params.lens_nearest_depth,
+                                                  VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+                VkWriteDescriptorSet write{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+                write.descriptorCount = 1;
+                write.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+                write.pImageInfo = &image;
+                context->vkCmdPushDescriptorSet()(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 2, 1, &write);
+            }
             for (const auto& transparent : transparent_draws) {
                 const auto& item = params.items[transparent.item_index];
                 const auto& gpu = *transparent.mesh;
@@ -3270,7 +3329,7 @@ namespace lfs::vis {
                                            shadow->target.image != VK_NULL_HANDLE &&
                                            shadow->target.resolution == item.shadow_map_resolution &&
                                            shadow->cached_light_vp_valid;
-                if (!params.lens_transparency_only) {
+                if (params.lens_pass == MeshLensPass::None) {
                     if (!writeLightUbo(draw,
                                        params,
                                        item,
@@ -3282,19 +3341,22 @@ namespace lfs::vis {
                     }
                     bindShadowMap(draw, shadow_active ? shadow->target : shadow_dummy);
                 }
-                const VkPipeline main_pipeline = params.lens_transparency_only
-                                                     ? (item.backface_culling ? pipeline_cull_lens : pipeline_no_cull_lens)
-                                                     : (item.backface_culling ? pipeline_cull_blend : pipeline_no_cull_blend);
+                VkPipeline main_pipeline = item.backface_culling ? pipeline_cull_blend : pipeline_no_cull_blend;
+                if (params.lens_pass == MeshLensPass::Nearest) {
+                    main_pipeline = item.backface_culling ? pipeline_cull_lens_nearest : pipeline_no_cull_lens_nearest;
+                } else if (params.lens_pass == MeshLensPass::Layers) {
+                    main_pipeline = item.backface_culling ? pipeline_cull_lens : pipeline_no_cull_lens;
+                }
                 vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, main_pipeline);
-                vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline_layout,
+                vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, layout,
                                         0, 1, &draw.descriptor, 0, nullptr);
-                vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline_layout,
+                vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, layout,
                                         1, 1, &mat.descriptor, 0, nullptr);
                 MeshPushConstants pc{};
                 const glm::mat4 mvp = view_projection * item.model;
                 std::memcpy(pc.mvp, &mvp[0][0], sizeof(pc.mvp));
                 std::memcpy(pc.model, &item.model[0][0], sizeof(pc.model));
-                vkCmdPushConstants(cb, pipeline_layout, VK_SHADER_STAGE_VERTEX_BIT,
+                vkCmdPushConstants(cb, layout, VK_SHADER_STAGE_VERTEX_BIT,
                                    0, sizeof(pc), &pc);
                 VkBuffer vbuf = gpu.vertex_buffer;
                 const VkDeviceSize voff = 0;
@@ -3302,7 +3364,7 @@ namespace lfs::vis {
                 vkCmdBindIndexBuffer(cb, gpu.index_buffer, 0, VK_INDEX_TYPE_UINT32);
                 vkCmdDrawIndexed(cb, sm.index_count, 1, sm.start_index, 0, 0);
             }
-            if (!params.lens_transparency_only && collision_pipeline_ready && !params.depth_view) {
+            if (params.lens_pass == MeshLensPass::None && collision_pipeline_ready && !params.depth_view) {
                 for (const auto& item : params.items) {
                     const auto found = collision_cache.find(item.collision.get());
                     const auto resource = found == collision_cache.end() ? nullptr : found->second.lock();
@@ -3359,7 +3421,8 @@ namespace lfs::vis {
     }
 
     bool VulkanMeshPass::supportsLensTransparency() const {
-        return impl_ && impl_->pipeline_cull_lens && impl_->pipeline_no_cull_lens;
+        return impl_ && impl_->pipeline_cull_lens && impl_->pipeline_no_cull_lens &&
+               impl_->pipeline_cull_lens_nearest && impl_->pipeline_no_cull_lens_nearest;
     }
 
     void VulkanMeshPass::discardImport(uint64_t mesh_id) {

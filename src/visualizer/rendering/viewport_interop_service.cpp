@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: GPL-3.0-or-later */
 
 #include "viewport_interop_service.hpp"
+#include "lfs/kernels/ppisp_response.inc"
 
 #include "core/logger.hpp"
 #include "output_image_pool.hpp"
@@ -71,7 +72,7 @@ namespace lfs::vis {
     struct ViewportInteropService::ChannelStorage {
         Channel scene;
         Channel split_right;
-        Channel aperture_background;
+        Channel aperture_ppisp;
         Channel depth_blit;
     };
 
@@ -95,25 +96,25 @@ namespace lfs::vis {
                 .publishes_published = false,
                 .log_timer_perf = true,
             };
-        case ChannelId::ApertureBackground:
         case ChannelId::SplitRight:
             return ChannelPolicy{
                 .id = id,
                 .vk_format = VK_FORMAT_R8G8B8A8_UNORM,
                 .cuda_format = lfs::rendering::CudaVulkanImageFormat::Rgba8Unorm,
-                .debug_name_prefix = id == ChannelId::SplitRight ? "split_right" : "aperture_background",
-                .failure_log_prefix = "Required Vulkan/CUDA auxiliary color interop failed",
+                .debug_name_prefix = "split_right",
+                .failure_log_prefix = "Required Vulkan/CUDA split-view interop failed",
                 .external_handle_early_out = false,
                 .publishes_published = true,
                 .log_timer_perf = false,
             };
+        case ChannelId::AperturePpisp:
         case ChannelId::DepthBlit:
             return ChannelPolicy{
-                .id = ChannelId::DepthBlit,
+                .id = id,
                 .vk_format = VK_FORMAT_R32_SFLOAT,
                 .cuda_format = lfs::rendering::CudaVulkanImageFormat::R32Sfloat,
-                .debug_name_prefix = "depth_blit",
-                .failure_log_prefix = "Required Vulkan/CUDA depth-blit interop failed",
+                .debug_name_prefix = id == ChannelId::DepthBlit ? "depth_blit" : "aperture_ppisp",
+                .failure_log_prefix = "Required Vulkan/CUDA float image interop failed",
                 .external_handle_early_out = false,
                 .publishes_published = true,
                 .log_timer_perf = false,
@@ -127,7 +128,7 @@ namespace lfs::vis {
           interop_pool_(std::make_unique<InteropPoolStorage>()) {
         channels_->scene.policy = policyFor(ChannelId::Scene);
         channels_->split_right.policy = policyFor(ChannelId::SplitRight);
-        channels_->aperture_background.policy = policyFor(ChannelId::ApertureBackground);
+        channels_->aperture_ppisp.policy = policyFor(ChannelId::AperturePpisp);
         channels_->depth_blit.policy = policyFor(ChannelId::DepthBlit);
     }
 
@@ -294,14 +295,29 @@ namespace lfs::vis {
         channel.flip_y = flip_y;
     }
 
-    void ViewportInteropService::setApertureBackground(std::shared_ptr<const lfs::core::Tensor> image,
-                                                       const glm::ivec2 size, const std::uint64_t generation) {
-        auto& channel = channels_->aperture_background;
-        channel.source_image = std::move(image);
-        channel.source_size = size;
+    void ViewportInteropService::setAperturePpispParameters(std::shared_ptr<const lfs::core::Tensor> parameters,
+                                                            const std::uint64_t generation) {
+        auto& channel = channels_->aperture_ppisp;
+        channel.source_image = std::move(parameters);
+        channel.source_size = {LFS_PPISP_PARAMETER_COUNT, 1};
         channel.source_generation = generation;
         if (!channel.source_image)
             clearPublished(channel);
+    }
+
+    bool ViewportInteropService::supportsAperturePpisp() const {
+        return !channels_->aperture_ppisp.disabled;
+    }
+
+    void ViewportInteropService::requestAperturePpispRetry() {
+        aperture_ppisp_retry_requested_.store(true, std::memory_order_relaxed);
+    }
+
+    void ViewportInteropService::rearmAperturePpispIfRequested() {
+        // Source parameters are cleared on every render. Only a scene, model or
+        // settings event can rearm a failed channel.
+        if (aperture_ppisp_retry_requested_.exchange(false, std::memory_order_relaxed))
+            channels_->aperture_ppisp.disabled = false;
     }
 
     void ViewportInteropService::setExternalSceneImage(const VkImage image,
@@ -459,7 +475,8 @@ namespace lfs::vis {
             }
             resetChannel(channel);
             LOG_ERROR("{}: {}", channel.policy.failure_log_prefix, message);
-            throw std::runtime_error(std::move(message));
+            if (channel.policy.id != ChannelId::AperturePpisp)
+                throw std::runtime_error(std::move(message));
         };
 
         // Cache-HIT fast path: when nothing about the source image changed since the last
@@ -498,6 +515,7 @@ namespace lfs::vis {
         // early outs and before cache-HIT, defer and slow-path work.
         if (!upload_stream_.valid()) {
             fail_required_interop("non-blocking CUDA upload stream is unavailable");
+            return;
         }
 
         if (decision.action == ViewportInteropAction::CacheHit) {
@@ -535,6 +553,7 @@ namespace lfs::vis {
             }
             if (!context.waitForCurrentFrameSlot()) {
                 fail_required_interop(std::format("frame slot wait failed: {}", context.lastError()));
+                return;
             }
         }
 
@@ -544,6 +563,7 @@ namespace lfs::vis {
         }
         if (frame_slot >= channel.targets.size()) {
             fail_required_interop(std::format("invalid frame slot {}", frame_slot));
+            return;
         }
         auto& target_ptr = channel.targets[frame_slot];
         if (!target_ptr) {
@@ -615,6 +635,7 @@ namespace lfs::vis {
                         context.destroyExternalImage(created.image);
                     }
                     fail_required_interop(error);
+                    return;
                 }
                 const std::uint64_t vulkan_ready_value = ++created.timeline_value;
                 if (!context.transitionImageLayoutImmediate(
@@ -633,6 +654,7 @@ namespace lfs::vis {
                     context.destroyExternalSemaphore(created.semaphore);
                     context.destroyExternalImage(created.image);
                     fail_required_interop(error);
+                    return;
                 }
                 // Complete the one-time Vulkan initialization before exporting the
                 // timeline to CUDA. Later handoffs remain asynchronous, but no
@@ -645,6 +667,7 @@ namespace lfs::vis {
                     context.destroyExternalSemaphore(created.semaphore);
                     context.destroyExternalImage(created.image);
                     fail_required_interop(error);
+                    return;
                 }
 
                 // Handle rule: release native handles exactly once per physical unit (first import).
@@ -676,6 +699,7 @@ namespace lfs::vis {
                     context.destroyExternalSemaphore(created.semaphore);
                     context.destroyExternalImage(created.image);
                     fail_required_interop(error);
+                    return;
                 }
                 created.layout = VK_IMAGE_LAYOUT_GENERAL;
 
@@ -688,8 +712,8 @@ namespace lfs::vis {
                     LOG_INFO("Vulkan/CUDA viewport interop target initialized for frame slot {}: valid {}x{} alloc {}x{}",
                              frame_slot, valid_size.x, valid_size.y, alloc_size.x, alloc_size.y);
                     break;
-                case ChannelId::ApertureBackground:
-                    LOG_INFO("Vulkan/CUDA lens background interop initialized for slot {}: valid {}x{} alloc {}x{}",
+                case ChannelId::AperturePpisp:
+                    LOG_INFO("Vulkan/CUDA aperture PPISP interop initialized for slot {}: valid {}x{} alloc {}x{}",
                              frame_slot, valid_size.x, valid_size.y, alloc_size.x, alloc_size.y);
                     break;
                 case ChannelId::SplitRight:
@@ -784,7 +808,7 @@ namespace lfs::vis {
         pending_uploads_.clear();
         prepareChannel(context, channels_->scene, resize_deferring);
         prepareChannel(context, channels_->split_right, resize_deferring);
-        prepareChannel(context, channels_->aperture_background, resize_deferring);
+        prepareChannel(context, channels_->aperture_ppisp, resize_deferring);
         prepareChannel(context, channels_->depth_blit, resize_deferring);
 
         // Submit one coalesced pre-frame transition to GENERAL for every unit
@@ -832,16 +856,20 @@ namespace lfs::vis {
                     if (!upload_stream_.synchronize()) {
                         // best-effort
                     }
+                    bool required_channel = false;
                     for (const auto& plan : pending_uploads_) {
                         if (plan.channel == nullptr) {
                             continue;
                         }
                         plan.channel->disabled = true;
+                        required_channel |= plan.channel->policy.id != ChannelId::AperturePpisp;
                         resetChannel(*plan.channel);
                         LOG_ERROR("{}: {}", plan.channel->policy.failure_log_prefix, message);
                     }
                     pending_uploads_.clear();
-                    throw std::runtime_error(message);
+                    if (required_channel)
+                        throw std::runtime_error(message);
+                    return;
                 }
                 for (auto* unit : units_transitioned_to_general) {
                     unit->layout = VK_IMAGE_LAYOUT_GENERAL;
@@ -863,7 +891,8 @@ namespace lfs::vis {
                 }
                 resetChannel(channel);
                 LOG_ERROR("{}: {}", channel.policy.failure_log_prefix, message);
-                throw std::runtime_error(std::move(message));
+                if (channel.policy.id != ChannelId::AperturePpisp)
+                    throw std::runtime_error(std::move(message));
             };
 
             assert(unit.layout == VK_IMAGE_LAYOUT_GENERAL &&
@@ -878,9 +907,11 @@ namespace lfs::vis {
                 if (!unit.interop.wait(unit.timeline_value, upload_stream_.stream())) {
                     fail_required_interop(std::format("CUDA wait for Vulkan image release failed: {}",
                                                       unit.interop.lastError()));
+                    continue;
                 }
                 if (!unit.interop.copyTensorToSurface(*channel.source_image, upload_stream_.stream())) {
                     fail_required_interop(std::format("CUDA copy failed: {}", unit.interop.lastError()));
+                    continue;
                 }
             }
             const std::uint64_t signal_value = ++unit.timeline_value;
@@ -893,6 +924,7 @@ namespace lfs::vis {
                 }
                 if (!unit.interop.signal(signal_value, upload_stream_.stream())) {
                     fail_required_interop(std::format("CUDA signal failed: {}", unit.interop.lastError()));
+                    continue;
                 }
             }
             // GENERAL→READ_ONLY + publish move to recordFrameBarriers (frame CB).
@@ -1074,9 +1106,17 @@ namespace lfs::vis {
                 resize_deferring;
         }
 
-        if (params.aperture_background_corrected) {
-            const auto& corrected = channels_->aperture_background;
-            params.aperture_background = corrected.published_image_view;
+        if (params.aperture_ppisp_active) {
+            const auto& ppisp = channels_->aperture_ppisp;
+            if (frame_slot < ppisp.targets.size()) {
+                const auto& target = ppisp.targets[frame_slot];
+                const bool upload_queued = target && std::ranges::any_of(
+                                                         pending_frame_barriers_, [&](const PendingFrameBarrier& pending) {
+                                                             return pending.target == target.get() && pending.source_generation == ppisp.source_generation;
+                                                         });
+                if (target && target->unit && (upload_queued || (target->uploaded_source_generation == ppisp.source_generation && target->unit->layout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)))
+                    params.aperture_ppisp_parameters = target->unit->image.view;
+            }
         }
 
         const auto& depth = channels_->depth_blit;
@@ -1140,7 +1180,7 @@ namespace lfs::vis {
         }
         resetChannel(channels_->scene);
         resetChannel(channels_->split_right);
-        resetChannel(channels_->aperture_background);
+        resetChannel(channels_->aperture_ppisp);
         resetChannel(channels_->depth_blit);
         if (teardown_context_ && interop_pool_) {
             drainInteropPool(*teardown_context_, /*force=*/true);
@@ -1159,7 +1199,7 @@ namespace lfs::vis {
         upload_stream_.reset();
         channels_->scene.source_image.reset();
         channels_->split_right.source_image.reset();
-        channels_->aperture_background.source_image.reset();
+        channels_->aperture_ppisp.source_image.reset();
         channels_->depth_blit.source_image.reset();
         external_scene_image_ = VK_NULL_HANDLE;
         external_scene_image_view_ = VK_NULL_HANDLE;

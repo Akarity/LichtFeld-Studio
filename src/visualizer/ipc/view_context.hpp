@@ -83,9 +83,10 @@ namespace lfs::vis {
         bool autofocus = false;
         float autofocus_settle_time = 2.24f;
         bool show_focus_point = true;
+        int dof_quality = default_dof_quality;
         bool focus_point_locked = false;
         std::array<float, 3> focus_point{};
-        float aperture_radius = 0.01f;
+        float aperture_radius = default_aperture_radius;
         float lens_scene_units_per_meter = 1.0f;
         float scaling_modifier = 1.0f;
         bool antialiasing = false;

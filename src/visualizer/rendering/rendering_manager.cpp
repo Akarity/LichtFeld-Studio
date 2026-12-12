@@ -220,8 +220,11 @@ namespace lfs::vis {
         return *viewport_interop_;
     }
 
-    void RenderingManager::prepareViewportInterop(VulkanContext& context) {
-        viewportInterop().prepareFrame(context, isViewportResizeDeferring());
+    void RenderingManager::prepareViewportInterop(VulkanContext& context, const bool viewport_capture) {
+        const bool ppisp_supported = viewportInterop().supportsAperturePpisp();
+        viewportInterop().prepareFrame(context, !viewport_capture && isViewportResizeDeferring());
+        if (ppisp_supported && !viewportInterop().supportsAperturePpisp())
+            markDirty(DirtyFlag::PPISP, FrameReason::SettingsChange);
     }
 
     void RenderingManager::bindViewportInteropParams(VulkanViewportPassParams& params,
@@ -235,6 +238,18 @@ namespace lfs::vis {
         if (viewport_interop_) {
             viewport_interop_->shutdown(context);
         }
+    }
+
+    bool RenderingManager::apertureAvailable() const {
+        return aperture_available_ && aperture_materials_supported_ && aperture_resources_supported_ &&
+               (!aperture_requires_ppisp_ || viewportInterop().supportsAperturePpisp());
+    }
+
+    void RenderingManager::setApertureMaterialsSupported(const bool supported) {
+        if (supported == aperture_materials_supported_)
+            return;
+        aperture_materials_supported_ = supported;
+        markDirty(DirtyFlag::CAMERA, FrameReason::SettingsChange);
     }
 
     void RenderingManager::setWakeCallback(std::function<void()> callback) {
@@ -656,6 +671,7 @@ namespace lfs::vis {
         invalidateGTComparisonImageCache();
         clearVulkanViewportImageState();
         vulkan_viewport_coordinate_size_ = {0, 0};
+        viewport_render_height_ = 0;
         last_logged_vksplat_render_error_.clear();
         vulkan_viewport_image_generation_ = 0;
         split_view_image_generation_ = 0;
@@ -996,7 +1012,10 @@ namespace lfs::vis {
                 environment_map_path_ =
                     std::make_shared<const std::filesystem::path>(sanitized_settings.environment_map_path);
             }
+            if (settings_.apply_appearance_correction != sanitized_settings.apply_appearance_correction)
+                viewportInterop().requestAperturePpispRetry();
             settings_ = sanitized_settings;
+            settings_.dof_quality = std::clamp(settings_.dof_quality, 1, max_dof_quality);
             settings_.autofocus_settle_time = std::isfinite(settings_.autofocus_settle_time)
                                                   ? std::clamp(settings_.autofocus_settle_time, 0.25f, 6.0f)
                                                   : 2.24f;
@@ -1017,9 +1036,8 @@ namespace lfs::vis {
             settings_.lens_scene_units_per_meter = std::isfinite(settings_.lens_scene_units_per_meter)
                                                        ? std::clamp(settings_.lens_scene_units_per_meter, 0.001f, 1000.0f)
                                                        : 1.0f;
-            settings_.aperture_radius = std::isfinite(settings_.aperture_radius)
-                                            ? std::clamp(settings_.aperture_radius, 0.0f, 1.0f)
-                                            : 0.01f;
+            if (!validApertureRadius(settings_.aperture_radius))
+                settings_.aperture_radius = default_aperture_radius;
             const bool gut_toggle_only =
                 settings_.raster_backend == previous_backend && settings_.gut != previous_gut;
             settings_.raster_backend = gut_toggle_only

@@ -312,7 +312,7 @@ namespace lfs::vis {
         [[nodiscard]] const Viewport& activeKeyboardViewport() const;
         bool focus_pick_pending_ = false;
         bool focus_pick_consumed_press_ = false;
-        glm::vec3 unprojectScreenPoint(double x, double y, float fallback_distance = 5.0f) const;
+        glm::vec3 unprojectScreenPoint(double x, double y, float fallback_distance = 5.0f, bool focus_pick = false) const;
         std::pair<glm::vec3, glm::vec3> computePickRay(double x, double y) const;
         input::ToolMode getCurrentToolMode() const;
         void clearViewportDragState();

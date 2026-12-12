@@ -6735,34 +6735,7 @@ namespace lfs::vis::gui {
             if (export_locked)
                 params.surface_hover.reset();
 
-            // Pull GPU mesh / environment frame populated by renderVulkanFrame.
-            // vulkan_viewport_pass rasterizes these on the GPU.
-            auto mesh_frame = rendering_manager->getVulkanMeshFrame();
-            params.mesh_view_projection = mesh_frame.view_projection;
-            params.mesh_camera_position = mesh_frame.camera_position;
-            params.mesh_camera_backward = mesh_frame.camera_backward;
-            params.mesh_depth_view = mesh_frame.depth_view;
-            params.mesh_depth_view_min = mesh_frame.depth_view_min;
-            params.mesh_depth_view_max = mesh_frame.depth_view_max;
-            params.mesh_depth_grayscale = mesh_frame.depth_grayscale;
-            params.mesh_items = std::move(mesh_frame.items);
-            params.mesh_panels = std::move(mesh_frame.panels);
-            params.environment = std::move(mesh_frame.environment);
-            params.depth_blit = std::move(mesh_frame.depth_blit);
-            const auto aperture_depth_view = params.depth_blit.external_image_view;
-            const auto aperture_depth_generation = params.depth_blit.external_image_generation;
-            params.split_view = std::move(mesh_frame.split_view);
-            // Late bind: interop-owned scene / depth-blit / split-view fields. Must
-            // run after params.split_view is populated (split stitching is gated on
-            // params.split_view.enabled).
-            params.aperture_background_corrected = mesh_frame.aperture_background_corrected;
-            params.aperture_background = mesh_frame.aperture_background;
-            params.aperture_background_depth = mesh_frame.aperture_background_depth;
-            params.aperture_splat_size = mesh_frame.aperture_splat_size;
-            rendering_manager->bindViewportInteropParams(params, frame_slot, export_locked);
-            params.aperture_depth_ready = mesh_frame.aperture_depth_ready &&
-                                          aperture_depth_view == params.depth_blit.external_image_view &&
-                                          aperture_depth_generation == params.depth_blit.external_image_generation;
+            bindViewportScene(params, frame_slot, export_locked);
         }
 
         // Use the same window-relative snapshot as cursor selection and hit tests.
@@ -6875,6 +6848,111 @@ namespace lfs::vis::gui {
         }
 
         return params;
+    }
+
+    void GuiManager::bindViewportScene(VulkanViewportPassParams& params, const std::size_t frame_slot,
+                                       const bool export_locked) const {
+        auto* const rendering_manager = viewer_->getRenderingManager();
+        // Pull GPU mesh / environment frame populated by renderVulkanFrame.
+        // vulkan_viewport_pass rasterizes these on the GPU.
+        auto mesh_frame = rendering_manager->getVulkanMeshFrame();
+        params.mesh_view_projection = mesh_frame.view_projection;
+        params.mesh_camera_position = mesh_frame.camera_position;
+        params.mesh_camera_backward = mesh_frame.camera_backward;
+        params.mesh_depth_view = mesh_frame.depth_view;
+        params.mesh_depth_view_min = mesh_frame.depth_view_min;
+        params.mesh_depth_view_max = mesh_frame.depth_view_max;
+        params.mesh_depth_grayscale = mesh_frame.depth_grayscale;
+        params.mesh_items = std::move(mesh_frame.items);
+        params.mesh_panels = std::move(mesh_frame.panels);
+        params.environment = std::move(mesh_frame.environment);
+        params.depth_blit = std::move(mesh_frame.depth_blit);
+        const auto aperture_depth_view = params.depth_blit.external_image_view;
+        const auto aperture_depth_generation = params.depth_blit.external_image_generation;
+        params.split_view = std::move(mesh_frame.split_view);
+        // Late bind: interop-owned scene / depth-blit / split-view fields. Must
+        // run after params.split_view is populated (split stitching is gated on
+        // params.split_view.enabled).
+        params.aperture_ppisp_active = mesh_frame.aperture_ppisp_active;
+        params.aperture_raw_splats = mesh_frame.aperture_raw_splats;
+        params.aperture_background = mesh_frame.aperture_background;
+        params.aperture_background_depth = mesh_frame.aperture_background_depth;
+        params.aperture_splat_size = mesh_frame.aperture_splat_size;
+        rendering_manager->bindViewportInteropParams(params, frame_slot, export_locked);
+        params.aperture_depth_ready = mesh_frame.aperture_depth_ready &&
+                                      aperture_depth_view == params.depth_blit.external_image_view &&
+                                      aperture_depth_generation == params.depth_blit.external_image_generation;
+    }
+
+    void GuiManager::configureViewportAperture(VulkanViewportPassParams& params, const VulkanContext::Frame& frame,
+                                               RenderingManager& rendering) const {
+        params.aperture_frame = &frame;
+        params.aperture_projection_generation = rendering.getViewportProjectionGeneration();
+        if (rendering.apertureEnabled() && !params.split_view.enabled) {
+            const auto settings = rendering.getSettings();
+            const bool dof = settings.depth_of_field && settings.aperture_radius > 0.0f &&
+                             (params.external_scene_image_view == VK_NULL_HANDLE ||
+                              params.aperture_depth_ready);
+            params.aperture_enabled = frame.sampled_depth_view != VK_NULL_HANDLE &&
+                                      dof;
+            params.autofocus = dof && settings.autofocus;
+            params.autofocus_settle_time = settings.autofocus_settle_time;
+            params.dof_quality = settings.dof_quality;
+            params.aperture_focus_distance = viewer_->effectiveFocusDistance(settings);
+            const auto& camera = params.environment;
+            params.aperture_focal_length = lensFocalLengthMm(
+                camera.intrinsics.y, camera.viewport_size.y, settings.focal_length_mm);
+            params.aperture_radius = dof ? aperturePupilRadius(settings.aperture_radius,
+                                                               params.aperture_focal_length,
+                                                               settings.lens_scene_units_per_meter)
+                                         : 0.0f;
+            params.aperture_focus_transition = settings.focus_transition;
+            params.aperture_focus_falloff = settings.focus_falloff / 100.0f;
+        }
+    }
+
+    bool GuiManager::recordViewportInterop(VulkanContext& context, const VulkanContext::Frame& frame,
+                                           RenderingManager& rendering) {
+        if (!context.finishActiveRendering(frame.command_buffer))
+            return false;
+        rendering.viewportInterop().recordFrameBarriers(frame.command_buffer, context);
+        if (!context.restartActiveRendering(frame.command_buffer, frame))
+            return false;
+        const auto completion = rendering.viewportInterop().frameCompletion();
+        return completion.semaphore == VK_NULL_HANDLE || completion.value == 0 ||
+               context.addFrameTimelineWait(completion.semaphore, completion.value,
+                                            VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
+    }
+
+    float GuiManager::sampleFocusDepth(const glm::vec2 uv) const {
+        const auto* rendering = viewer_ ? viewer_->getRenderingManager() : nullptr;
+        return rendering && vulkan_viewport_pass_
+                   ? vulkan_viewport_pass_->sampleFocusDepth(uv, rendering->getViewportProjectionGeneration())
+                   : -1.0f;
+    }
+
+    bool GuiManager::recordOffscreenViewport(VulkanContext& context, const VulkanContext::Frame& frame, const int dof_quality) {
+        auto& rendering = *viewer_->getRenderingManager();
+        if (!recordViewportInterop(context, frame, rendering))
+            return false;
+        VulkanViewportPassParams params{};
+        params.frame_slot = frame.frame_slot;
+        params.viewport_size = {frame.extent.width, frame.extent.height};
+        params.framebuffer_scale = {1.0f, 1.0f};
+        params.background_color = rendering.getSettings().background_color;
+        bindViewportScene(params, frame.frame_slot, false);
+        configureViewportAperture(params, frame, rendering);
+        params.dof_quality = dof_quality;
+        if (!vulkan_viewport_pass_)
+            vulkan_viewport_pass_ = std::make_unique<VulkanViewportPass>();
+        if (!vulkan_viewport_pass_->init(context))
+            return false;
+        if (!params.aperture_enabled || !vulkan_viewport_pass_->supportsApertureMaterials(params) ||
+            !vulkan_viewport_pass_->prepareApertureFrame(params))
+            return false;
+        vulkan_viewport_pass_->prepare(context, params);
+        return vulkan_viewport_pass_->record(frame.command_buffer, frame.extent, params, true) &&
+               context.hasActiveRendering();
     }
 
     void GuiManager::recordVulkanViewport(VkCommandBuffer command_buffer,
@@ -8971,36 +9049,8 @@ namespace lfs::vis::gui {
                            vulkan_context->beginFrame(clear_value, frame);
             }
             if (begin_ok) {
-                if (rendering) {
-                    // #1575: GENERAL→READ_ONLY barriers + CUDA S2 waits on the frame
-                    // submit, before any sampling of interop images (slot B).
-                    // beginFrame opens dynamic rendering, while image layout
-                    // transitions are forbidden inside that scope. Bracket
-                    // the interop barrier recording with an explicit end/restart.
-                    if (!vulkan_context->finishActiveRendering(frame.command_buffer)) {
-                        LOG_ERROR("Unable to close dynamic rendering before viewport interop barriers: {}",
-                                  vulkan_context->lastError());
-                    }
-                    rendering->viewportInterop().recordFrameBarriers(frame.command_buffer,
-                                                                     *vulkan_context);
-                    if (!vulkan_context->restartActiveRendering(frame.command_buffer, frame)) {
-                        LOG_ERROR("Unable to restart dynamic rendering after viewport interop barriers: {}",
-                                  vulkan_context->lastError());
-                    }
-                    const auto completion = rendering->viewportInterop().frameCompletion();
-                    if (completion.semaphore != VK_NULL_HANDLE && completion.value != 0) {
-                        LOG_TIMER_THRESHOLD("gui_render.vksplat_completion_wait_submit", 0.25);
-                        // VkSplat color/split/depth outputs are first consumed only by
-                        // fragment sampling in the viewport pass graph. Earlier graphics
-                        // work can proceed while the async compute submission finishes.
-                        if (!vulkan_context->addFrameTimelineWait(completion.semaphore,
-                                                                  completion.value,
-                                                                  VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT)) {
-                            LOG_ERROR("Unable to wait on VkSplat frame completion timeline: {}",
-                                      vulkan_context->lastError());
-                        }
-                    }
-                }
+                if (rendering && !recordViewportInterop(*vulkan_context, frame, *rendering))
+                    LOG_ERROR("Unable to record Vulkan viewport interop: {}", vulkan_context->lastError());
                 // Mark the due refresh consumed before buildVulkanViewportParams
                 // can re-arm the timer for a partial upload batch.
                 static_cast<void>(consumeCameraThumbnailRefresh());
@@ -9019,30 +9069,8 @@ namespace lfs::vis::gui {
                 }
                 bool viewport_pass_ready = false;
                 auto* aperture_renderer = viewer_ ? viewer_->getRenderingManager() : nullptr;
-                if (aperture_renderer && !viewer_->hasActiveSceneCaptureJob() &&
-                    !app_store().vr_state.get().active) {
-                    viewport_params.aperture_frame = &frame;
-                    if (aperture_renderer->apertureEnabled() && !viewport_params.split_view.enabled) {
-                        const auto settings = aperture_renderer->getSettings();
-                        const bool dof = settings.depth_of_field && settings.aperture_radius > 0.0f &&
-                                         (viewport_params.external_scene_image_view == VK_NULL_HANDLE ||
-                                          viewport_params.aperture_depth_ready);
-                        viewport_params.aperture_enabled = frame.sampled_depth_view != VK_NULL_HANDLE &&
-                                                           dof;
-                        viewport_params.autofocus = dof && settings.autofocus;
-                        viewport_params.autofocus_settle_time = settings.autofocus_settle_time;
-                        viewport_params.aperture_focus_distance = viewer_->effectiveFocusDistance(settings);
-                        const auto& camera = viewport_params.environment;
-                        viewport_params.aperture_focal_length = lensFocalLengthMm(
-                            camera.intrinsics.y, camera.viewport_size.y, settings.focal_length_mm);
-                        viewport_params.aperture_radius = dof ? aperturePupilRadius(settings.aperture_radius,
-                                                                                    viewport_params.aperture_focal_length,
-                                                                                    settings.lens_scene_units_per_meter)
-                                                              : 0.0f;
-                        viewport_params.aperture_focus_transition = settings.focus_transition;
-                        viewport_params.aperture_focus_falloff = settings.focus_falloff / 100.0f;
-                    }
-                }
+                if (aperture_renderer && !app_store().vr_state.get().active)
+                    configureViewportAperture(viewport_params, frame, *aperture_renderer);
                 if (viewport_params.aperture_enabled && viewport_params.autofocus) {
                     const auto generation = aperture_renderer->getViewportProjectionGeneration();
                     if (autofocus_projection_generation_ != generation ||
@@ -9058,7 +9086,15 @@ namespace lfs::vis::gui {
                     vulkan_viewport_pass_ = std::make_unique<VulkanViewportPass>();
                 }
                 viewport_pass_ready = vulkan_viewport_pass_->init(*vulkan_context);
+                const bool aperture_materials_supported =
+                    viewport_pass_ready && vulkan_viewport_pass_->supportsApertureMaterials(viewport_params);
+                if (aperture_renderer)
+                    aperture_renderer->setApertureMaterialsSupported(aperture_materials_supported);
+                viewport_params.aperture_enabled &= aperture_materials_supported;
                 if (viewport_pass_ready) {
+                    const bool aperture_ready = vulkan_viewport_pass_->prepareApertureFrame(viewport_params);
+                    if (aperture_renderer)
+                        aperture_renderer->setApertureResourcesSupported(aperture_ready);
                     LOG_TIMER_THRESHOLD("gui_render.viewport_pass_prepare_record", 0.25);
                     vulkan_viewport_pass_->prepare(*vulkan_context, viewport_params);
                     if (auto* const rendering_manager = viewer_ ? viewer_->getRenderingManager() : nullptr) {
@@ -9069,8 +9105,10 @@ namespace lfs::vis::gui {
                         VulkanContext* context;
                         const VulkanContext::Frame* frame;
                     } scene_capture_context{vulkan_context, &frame};
-                    const bool capture_armed = !viewport_params.mesh_items.empty() && viewer_ &&
-                                               viewer_->hasActiveSceneCaptureJob();
+                    const bool capture_armed = viewer_ && viewer_->hasActiveSceneCaptureJob() &&
+                                               viewer_->canCaptureCompositedViewport() &&
+                                               (!aperture_renderer || !aperture_renderer->apertureEnabled() ||
+                                                viewport_params.aperture_enabled);
                     if (capture_armed) {
                         vulkan_context->requestSceneCapture();
                         viewport_params.scene_capture_context = &scene_capture_context;

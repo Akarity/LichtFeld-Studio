@@ -169,14 +169,19 @@ void main() {
         imageStore(out_depth, pixel, vec4(back_inv));
         int stride = imageSize(out_depth).y / 3;
         imageStore(out_depth, pixel + ivec2(0, stride), vec4(inv_front));
-        imageStore(out_depth, pixel + ivec2(0, 2 * stride), vec4(state.a));
         bool transparent = pc.transparent_background != 0u;
-        vec3 back = transparent ? state.rgb / max(back_coverage, 1e-6)
-                                : state.rgb + state.a * pc.background.rgb;
+        // The clear color is only observed through *both* layers. A peeled
+        // texel behind an opaque surface may have partial support. Blending
+        // its missing samples with the clear color darkens the focus pull.
+        float clear = transparent ? 0.0 : state.a * through;
+        float support = back_coverage + clear;
+        imageStore(out_depth, pixel + ivec2(0, 2 * stride), vec4(1.0 - support));
+        vec3 back = (state.rgb + clear * pc.background.rgb) / max(support, 1e-6);
         back = max(back, vec3(0.0));
         if (pc.splat_render_profile == 0u)
             back = lfsDisplayTone(back, pc.color_tonemapping, pc.color_exposure);
-        imageStore(out_image, pixel, vec4(clamp(back, vec3(0.0), vec3(1.0)), coverage));
+        // Filter color and support together across half-resolution texels.
+        imageStore(out_image, pixel, vec4(clamp(back, vec3(0.0), vec3(1.0)) * support, coverage));
         return;
     }
     float depth = pixel_depth[idx];

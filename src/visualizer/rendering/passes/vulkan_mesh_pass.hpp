@@ -66,6 +66,10 @@ namespace lfs::vis {
         bool full_viewport_projection = false;
     };
 
+    enum class MeshLensPass { None,
+                              Nearest,
+                              Layers };
+
     struct VulkanMeshPassParams {
         glm::mat4 view_projection{1.0f};
         glm::vec3 camera_position{0.0f};
@@ -81,7 +85,9 @@ namespace lfs::vis {
         std::size_t frame_slot = 0;
         std::size_t draw_group = 0;
         std::size_t draw_group_count = 1;
-        bool lens_transparency_only = false;
+        MeshLensPass lens_pass = MeshLensPass::None;
+        VkImageView lens_nearest_depth = VK_NULL_HANDLE;
+        VkSampler lens_depth_sampler = VK_NULL_HANDLE;
     };
 
     class LFS_VIS_API VulkanMeshPass {

@@ -9,7 +9,10 @@ layout(location = 4) in mat3 inTBN;
 
 layout(location = 0) out vec4 outColor;
 #ifdef LFS_MESH_LENS
-layout(location = 1) out vec4 outLensDepth;
+layout(location = 1) out vec4 outRearColor;
+layout(location = 2) out vec4 outRearDepth;
+layout(location = 3) out vec4 outCompositeColor;
+layout(set = 2, binding = 0) uniform sampler2D lensNearestDepth;
 #endif
 
 // Set 0 = per-frame light/camera state + shadow map.
@@ -137,6 +140,11 @@ void main() {
         }
         albedo.a = 1.0;
     }
+#ifdef LFS_MESH_LENS_DEPTH
+    if (albedo.a <= 0.0)
+        discard;
+    outColor = vec4(gl_FragCoord.z);
+#else
 
     float metallic = u_material.emissive_metallic.w;
     float roughness = u_material.roughness_flags.x;
@@ -196,8 +204,16 @@ void main() {
 
     outColor = vec4(color, albedo.a);
 #ifdef LFS_MESH_LENS
-    float depth = dot(inWorldPos - u_light.camera_pos.xyz, u_light.camera_forward.xyz);
-    float inverse_depth = 1.0 / max(depth, 1e-4);
-    outLensDepth = vec4(vec3(inverse_depth), albedo.a);
+    outCompositeColor = outColor;
+    float nearest = texelFetch(lensNearestDepth, ivec2(gl_FragCoord.xy), 0).r;
+    outRearColor = vec4(0.0);
+    outRearDepth = vec4(0.0);
+    if (gl_FragCoord.z > nearest) {
+        float depth = dot(inWorldPos - u_light.camera_pos.xyz, u_light.camera_forward.xyz);
+        outColor = vec4(0.0);
+        outRearColor = vec4(color, albedo.a);
+        outRearDepth = vec4(vec3(1.0 / max(depth, 1e-4)), albedo.a);
+    }
+#endif
 #endif
 }
