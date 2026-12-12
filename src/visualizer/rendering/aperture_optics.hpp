@@ -19,6 +19,16 @@ namespace lfs::vis {
         return f_stop > 0.0f ? reference_pupil_scale / f_stop : 0.0f;
     }
 
+    // Per-channel displacement at the corner, in percent of the image radius.
+    inline constexpr float default_chromatic_shift = 0.05f;
+    inline constexpr float max_chromatic_shift = 0.8f;
+    inline constexpr float default_chromatic_edge_bias = 75.0f;
+
+    constexpr bool hasLensEffects(const auto& settings) {
+        return (settings.depth_of_field && settings.aperture_radius > 0.0f) ||
+               (settings.chromatic_aberration_enabled && settings.chromatic_shift > 0.0f);
+    }
+
     inline constexpr int default_dof_quality = 2;
     inline constexpr int max_dof_quality = 4;
     inline constexpr float max_aperture_fstop = 128.0f;

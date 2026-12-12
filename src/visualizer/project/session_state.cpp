@@ -637,6 +637,10 @@ namespace lfs::vis::project {
         const auto& render_settings_fields() {
             static const std::vector<JsonField<RenderSettings>> fields{
                 required_field("focal_length_mm", &RenderSettings::focal_length_mm),
+                optional_field("chromatic_aberration_enabled", &RenderSettings::chromatic_aberration_enabled),
+                optional_field("chromatic_shift", &RenderSettings::chromatic_shift),
+                optional_field("chromatic_edge_bias", &RenderSettings::chromatic_edge_bias),
+                optional_field("chromatic_reverse", &RenderSettings::chromatic_reverse),
                 optional_field("depth_of_field", &RenderSettings::depth_of_field),
                 optional_field("focus_distance", &RenderSettings::focus_distance),
                 optional_field("focus_transition", &RenderSettings::focus_transition),
@@ -966,6 +970,10 @@ namespace lfs::vis::project {
         // Older VIEW chapters have no lens settings. Never inherit a picked
         // point, autofocus or lens calibration from the previously open scene.
         const RenderSettings defaults{};
+        settings.chromatic_aberration_enabled = defaults.chromatic_aberration_enabled;
+        settings.chromatic_shift = defaults.chromatic_shift;
+        settings.chromatic_edge_bias = defaults.chromatic_edge_bias;
+        settings.chromatic_reverse = defaults.chromatic_reverse;
         settings.depth_of_field = defaults.depth_of_field;
         settings.focus_distance = defaults.focus_distance;
         settings.focus_transition = defaults.focus_transition;
@@ -988,6 +996,15 @@ namespace lfs::vis::project {
                 render_settings_fields());
             !status) {
             return std::move(status).error();
+        }
+        // Earlier lens previews stored a signed, normalized cubic shift.
+        if (!json.contains("chromatic_aberration_enabled")) {
+            if (const auto shift = scalar<float>(json, "chromatic_aberration"); shift && *shift != 0.0f) {
+                settings.chromatic_aberration_enabled = true;
+                settings.chromatic_shift = std::abs(*shift) * max_chromatic_shift;
+                settings.chromatic_edge_bias = 100.0f;
+                settings.chromatic_reverse = *shift < 0.0f;
+            }
         }
         // Preserve the sampling rate of projects written with the preview toggle.
         if (!json.contains("dof_quality") && !scalar<bool>(json, "dof_fast_preview").value_or(true))

@@ -143,6 +143,8 @@ namespace lfs::vis {
         float autofocus_settle_time = 2.24f;
         float aperture_focus_distance = 1.0f;
         float aperture_radius = 0.0f;
+        float chromatic_shift = 0.0f;
+        float chromatic_edge_bias = 0.0f;
         float aperture_focus_transition = 0.0f;
         float aperture_focus_falloff = 0.0f;
         float aperture_focal_length = 35.0f;

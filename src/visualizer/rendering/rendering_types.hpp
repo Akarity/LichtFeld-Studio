@@ -308,6 +308,10 @@ namespace lfs::vis {
 
         // Core rendering settings
         float focal_length_mm = lfs::rendering::DEFAULT_FOCAL_LENGTH_MM;
+        bool chromatic_aberration_enabled = false;
+        float chromatic_shift = default_chromatic_shift;
+        float chromatic_edge_bias = default_chromatic_edge_bias;
+        bool chromatic_reverse = false;
         bool depth_of_field = false;
         float focus_distance = 3.0f;
         float focus_transition = 0.0f;

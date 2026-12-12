@@ -1010,6 +1010,12 @@ namespace lfs::vis {
             if (settings_.apply_appearance_correction != sanitized_settings.apply_appearance_correction)
                 viewportInterop().requestAperturePpispRetry();
             settings_ = sanitized_settings;
+            settings_.chromatic_shift = std::isfinite(settings_.chromatic_shift)
+                                            ? std::clamp(settings_.chromatic_shift, 0.0f, max_chromatic_shift)
+                                            : default_chromatic_shift;
+            settings_.chromatic_edge_bias = std::isfinite(settings_.chromatic_edge_bias)
+                                                ? std::clamp(settings_.chromatic_edge_bias, 0.0f, 100.0f)
+                                                : default_chromatic_edge_bias;
             settings_.dof_quality = std::clamp(settings_.dof_quality, 1, max_dof_quality);
             settings_.autofocus_settle_time = std::isfinite(settings_.autofocus_settle_time)
                                                   ? std::clamp(settings_.autofocus_settle_time, 0.25f, 6.0f)

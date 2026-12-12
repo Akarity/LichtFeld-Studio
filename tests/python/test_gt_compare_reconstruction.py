@@ -144,7 +144,7 @@ def test_camera_navigation_and_reference_restoration(comparison):
     assert ImageChops.difference(first, restored).getbbox() is None
 
 
-def test_depth_of_field_is_unavailable_in_gt_comparison(comparison):
+def test_lens_effects_are_unavailable_in_gt_comparison(comparison):
     from PIL import ImageChops
 
     endpoint = comparison
@@ -153,11 +153,13 @@ def test_depth_of_field_is_unavailable_in_gt_comparison(comparison):
     try:
         _python(endpoint, "lf.get_render_settings().focus_distance = 1.0\n"
                           "lf.get_render_settings().aperture_radius = 1.0\n"
-                          "lf.get_render_settings().depth_of_field = True")
+                          "lf.get_render_settings().depth_of_field = True\n"
+                          "lf.get_render_settings().chromatic_aberration_enabled = True")
         requested = _image(endpoint)
         _python(endpoint, "assert lf.ui.is_gt_comparison_active()\n"
                           "assert lf.get_render_settings().depth_of_field\n"
                           "assert not lf.viewport_depth_of_field_available()")
         assert ImageChops.difference(baseline, requested).getbbox() is None
     finally:
-        _python(endpoint, "lf.get_render_settings().depth_of_field = False")
+        _python(endpoint, "lf.get_render_settings().depth_of_field = False\n"
+                          "lf.get_render_settings().chromatic_aberration_enabled = False")

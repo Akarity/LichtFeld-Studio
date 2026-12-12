@@ -35,6 +35,78 @@ def _write_splats(path, vertices):
             output.write(struct.pack("<17f", *vertex))
 
 
+def test_chromatic_aberration_preserves_focus_and_moves_only_red_and_blue(tmp_path):
+    import numpy as np
+    from PIL import Image
+    from test_api_camera_project_runtime import _editor
+
+    # Neutral stripes reveal channel displacement independently of scene color.
+    model = tmp_path / "stripes.ply"
+    _write_splats(model, [
+        (x * 0.02, y * 0.02, 2, 0, 0, 0, shade, shade, shade, 5, -4, -4, -4, 1, 0, 0, 0)
+        for y in range(-28, 29) for x in range(-42, 43)
+        for shade in [1.5 if x % 4 < 2 else -1.5]
+    ])
+    with isolated_app(tmp_path) as endpoint:
+        _tool(endpoint, "scene_load_ply", {"path": str(model)})
+        job = _tool(endpoint, "runtime_job_wait", {"job_id": "import.dataset", "timeout_ms": 60000})
+        assert job["success"], job
+        _editor(endpoint, """import lichtfeld as lf
+lf.set_camera((0,0,0), (0,0,-1))
+s = lf.get_render_settings()
+s.show_grid = False
+s.apply_appearance_correction = False
+s.focal_length_mm = 60
+s.aperture_fstop = 2.8
+s.focus_distance = 1.0
+s.autofocus = False
+s.chromatic_shift = 0.8
+""")
+
+        def render(name, enabled=True, reverse=False, bias=0, samples=1):
+            path = tmp_path / f"{name}.png"
+            _editor(endpoint, f"""s.chromatic_aberration_enabled = {enabled}
+s.chromatic_reverse = {reverse}
+s.chromatic_edge_bias = {bias}
+lf.export_viewport_image({str(path)!r}, width=641, height=421,
+                         dof_supersampling={samples}, include_provenance=False)""")
+            with Image.open(path) as image:
+                return np.asarray(image.convert("RGB"), dtype=np.int16)
+
+        _editor(endpoint, "s.depth_of_field=False; s.raster_backend='3dgs'")
+        linear = render("linear")
+        reverse = render("reverse", reverse=True)
+        cubic = render("cubic", bias=100)
+        assert np.max(abs(reverse - linear[:, :, ::-1])) <= 1
+
+        def separation(image):
+            return abs(image[160:260, 440:560, 0] - image[160:260, 440:560, 2]).mean()
+
+        assert separation(linear) > max(2, 2 * separation(cubic))
+        rejected = tmp_path / "no-dof.png"
+        _editor(endpoint, f"""try:
+    lf.export_viewport_image({str(rejected)!r}, dof_supersampling=2)
+except ValueError:
+    pass
+else:
+    raise AssertionError("DoF supersampling accepted without depth of field")""")
+        assert not rejected.exists()
+
+        for backend, samples in (("3dgs", 1), ("3dgut", 2)):
+            _editor(endpoint, f"s.raster_backend={backend!r}; s.depth_of_field=True")
+            plain = render(backend + "-dof", enabled=False, samples=samples)
+            combined = render(backend + "-both", samples=samples)
+            assert np.max(abs(plain[:, :, 1] - combined[:, :, 1])) <= 1
+            assert np.max(abs(plain[210, 320] - combined[210, 320])) <= 1
+            assert separation(combined) > 1
+            if samples == 1:
+                # The red channel must sample the already blurred result.
+                x = np.arange(641)
+                expected = np.interp(x + (x - 320) * 0.008, x, plain[210, :, 0])
+                assert abs(combined[210, :, 0] - expected).mean() < 1
+                assert abs(plain[:, :, 1] - linear[:, :, 1]).mean() > 1
+
+
 def test_capture_sorts_visible_splats_by_depth_before_model_id(tmp_path):
     from PIL import Image, ImageChops, ImageStat
     from test_api_camera_project_runtime import _editor, _ui_editor
@@ -665,6 +737,13 @@ lf.get_render_settings().focus_distance=2.5""")
             requested = viewport_image(endpoint, tmp_path, "environment-dof-requested", require_green=False)
             _editor(endpoint, "assert lf.viewport_depth_of_field_available()")
             assert ImageChops.difference(patch(environment), patch(requested)).getbbox() is not None
+            # Switch from DoF to color-only processing while the HDRI is active.
+            # The latter has no depth or separate sky target.
+            _editor(endpoint, "s.depth_of_field=False; s.chromatic_aberration_enabled=True; s.chromatic_shift=0.8")
+            fringes = viewport_image(endpoint, tmp_path, "environment-chromatic", require_green=False)
+            assert ImageChops.difference(environment.getchannel("G"), fringes.getchannel("G")).getbbox() is None
+            assert ImageChops.difference(environment.getchannel("R"), fringes.getchannel("R")).getbbox() is not None
+            _editor(endpoint, "s.chromatic_aberration_enabled=False; s.depth_of_field=True")
             _settings(endpoint, environment_mode=0, apply_appearance_correction=True)
             viewport_image(endpoint, tmp_path, "solid-dof-restored", require_green=False)
             _editor(endpoint, "assert lf.viewport_depth_of_field_available()")

@@ -2646,8 +2646,7 @@ namespace lfs::vis {
             viewportInterop().rearmAperturePpispIfRequested();
         const bool ppisp_supported = !appearance_active || viewportInterop().supportsAperturePpisp();
         const bool aperture_eligible = aperture_available && aperture_materials_supported_ && ppisp_supported &&
-                                       frame_settings.depth_of_field &&
-                                       frame_settings.aperture_radius > 0.0f;
+                                       hasLensEffects(frame_settings);
         if (context.on_screen || context.viewport_capture) {
             aperture_available_ = scene_supports_aperture;
             aperture_requires_ppisp_ = appearance_active;
@@ -4828,15 +4827,15 @@ namespace lfs::vis {
             }
         } else if (has_visible_gaussian_model && hasRenderableGaussians(model)) {
             auto request = buildViewportRenderRequest(frame_ctx, render_size);
-            if (aperture_eligible) {
-                if (context.viewport_capture) {
-                    // Match normal still exports. Gaussian dilation is specified
-                    // in viewport pixels, even when supersampling the lens.
-                    const int reference_height = static_cast<int>(std::lround(
-                        static_cast<float>(framebuffer_viewport_rect_.size.y) *
-                        effectiveSceneRenderScale(frame_settings.render_scale, 1.0f, false)));
-                    request.frame_view.rasterization_scale = exportRasterizationScale(render_size.y, reference_height);
-                }
+            if (aperture_eligible && context.viewport_capture) {
+                // Match normal still exports. Gaussian dilation is specified
+                // in viewport pixels, even when supersampling the lens.
+                const int reference_height = static_cast<int>(std::lround(
+                    static_cast<float>(framebuffer_viewport_rect_.size.y) *
+                    effectiveSceneRenderScale(frame_settings.render_scale, 1.0f, false)));
+                request.frame_view.rasterization_scale = exportRasterizationScale(render_size.y, reference_height);
+            }
+            if (aperture_eligible && frame_settings.depth_of_field) {
                 // The filter reads every pixel, unlike the frustum and picking
                 // paths which can restrict HiGS depth replay to selected tiles.
                 request.require_exact_depth = true;

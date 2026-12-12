@@ -138,7 +138,7 @@ namespace lfs::python {
                 if (renderer) {
                     const auto settings = renderer->getSettings();
                     if (require_composite ||
-                        (settings.depth_of_field && settings.aperture_radius > 0.0f && renderer->apertureAvailable()))
+                        (vis::hasLensEffects(settings) && renderer->apertureAvailable()))
                         return impl->captureCompositedViewportRender(size, dof_supersampling);
                 }
                 if (require_composite)
@@ -864,6 +864,10 @@ namespace lfs::python {
 
         // View Settings
         add_float(&Proxy::focal_length_mm, "focal_length_mm", "Focal Length", "Focal length in mm", 35.0, 10.0, 200.0);
+        add_bool(&Proxy::chromatic_aberration_enabled, "chromatic_aberration_enabled", "Chromatic Aberration", "Simulate lateral chromatic aberration", false);
+        add_float(&Proxy::chromatic_shift, "chromatic_shift", "Corner Shift", "Red and blue shift per channel as a percentage of the image radius", vis::default_chromatic_shift, 0.0, vis::max_chromatic_shift);
+        add_float(&Proxy::chromatic_edge_bias, "chromatic_edge_bias", "Edge Bias", "Blend linear magnification into cubic radial distortion in percent", vis::default_chromatic_edge_bias, 0.0, 100.0);
+        add_bool(&Proxy::chromatic_reverse, "chromatic_reverse", "Reverse Fringes", "Swap the red and blue displacement directions", false);
         add_bool(&Proxy::depth_of_field, "depth_of_field", "Depth of Field", "Apply depth-aware blur to the viewport", false);
         add_bool(&Proxy::focus_point_locked, "focus_point_locked", "Lock Focus Point", "Keep the picked scene point in focus", false);
         group.properties.back().flags = core::prop::PROP_READONLY;
@@ -1674,10 +1678,9 @@ namespace lfs::python {
             render_settings && render_settings->split_view_mode != static_cast<int>(vis::SplitViewMode::Disabled);
 
         const bool native_size = target_width <= 0 && target_height <= 0;
-        const bool aperture = !transparent && !split_view && render_settings && render_settings->depth_of_field &&
-                              render_settings->aperture_radius > 0.0f &&
+        const bool aperture = !transparent && !split_view && render_settings && vis::hasLensEffects(*render_settings) &&
                               onFocusViewerThread(false, viewportFocusAvailable);
-        if (dof_supersampling != 1 && !aperture)
+        if (dof_supersampling != 1 && (!aperture || !render_settings->depth_of_field))
             throw std::invalid_argument("DoF supersampling requires an opaque export with active depth of field");
         if (target_width <= 0 && target_height <= 0) {
             target_width = current_width;
@@ -1831,7 +1834,7 @@ namespace lfs::python {
               "Get the most recently captured CPU-visible viewport render if available (does not force GPU readback)");
 
         m.def("capture_viewport", &capture_viewport,
-              "Capture the viewport render with depth of field when available.");
+              "Capture the viewport render with active lens effects when available.");
 
         m.def("export_viewport_image",
               &export_viewport_image,
@@ -1852,7 +1855,7 @@ Args:
     format: 'png', 'jpg', or empty to infer from path.
     width: Target width in pixels. If zero with a positive height, preserves viewport aspect.
     height: Target height in pixels. If both dimensions are zero, uses the current viewport size.
-        Opaque exports include active viewport depth of field when available.
+        Opaque exports include active viewport depth of field and chromatic aberration when available.
     transparent: For PNG only, export straight RGBA from the preview renderer.
     jpeg_quality: JPEG compression quality in [1, 100].
     include_provenance: When true, writes a full Comment stamp on PNG and JPEG; when false, a minimal build stamp is still embedded.

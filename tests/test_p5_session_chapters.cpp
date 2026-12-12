@@ -1471,6 +1471,34 @@ namespace {
         EXPECT_TRUE(renderSettingsFromProjectJson(written));
     }
 
+    TEST(P5SessionChapterTest, ChromaticAberrationRestoresPerViewAndMigratesSignedShift) {
+        lfs::vis::RenderSettings settings;
+        settings.chromatic_aberration_enabled = true;
+        settings.chromatic_shift = 0.125f;
+        settings.chromatic_edge_bias = 35.0f;
+        auto json = renderSettingsToProjectJson(settings);
+        auto restored = renderSettingsFromProjectJson(json);
+        ASSERT_TRUE(restored);
+        EXPECT_TRUE(restored->chromatic_aberration_enabled);
+        EXPECT_FLOAT_EQ(restored->chromatic_shift, settings.chromatic_shift);
+        EXPECT_FLOAT_EQ(restored->chromatic_edge_bias, settings.chromatic_edge_bias);
+
+        for (const auto* key : {"chromatic_aberration_enabled", "chromatic_shift", "chromatic_edge_bias", "chromatic_reverse"})
+            json.erase(key);
+        restored = renderSettingsFromProjectJson(json, settings);
+        ASSERT_TRUE(restored);
+        EXPECT_FALSE(restored->chromatic_aberration_enabled);
+        EXPECT_FLOAT_EQ(restored->chromatic_shift, lfs::vis::RenderSettings{}.chromatic_shift);
+
+        json["chromatic_aberration"] = -0.5f;
+        restored = renderSettingsFromProjectJson(json);
+        ASSERT_TRUE(restored);
+        EXPECT_TRUE(restored->chromatic_aberration_enabled);
+        EXPECT_TRUE(restored->chromatic_reverse);
+        EXPECT_FLOAT_EQ(restored->chromatic_shift, 0.4f);
+        EXPECT_FLOAT_EQ(restored->chromatic_edge_bias, 100.0f);
+    }
+
     TEST(P5SessionChapterTest, LensQualityAndFocusBelongToTheRestoredView) {
         lfs::vis::RenderSettings settings;
         settings.depth_of_field = true;
