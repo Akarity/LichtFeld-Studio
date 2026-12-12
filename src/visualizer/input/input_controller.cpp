@@ -879,6 +879,8 @@ namespace lfs::vis {
     }
 
     void InputController::onWindowFocusLost() {
+        focus_pick_pending_ = false;
+        focus_pick_consumed_press_ = false;
         pauseGamepadNavigation();
         if (current_cursor_ != CursorType::Default) {
             SDL_SetCursor(SDL_GetDefaultCursor());
@@ -1014,6 +1016,30 @@ namespace lfs::vis {
                  button, action, x, y, static_cast<int>(drag_mode_));
         auto* gui = services().guiOrNull();
         const bool is_left_button = button == static_cast<int>(input::AppMouseButton::LEFT);
+        if (is_left_button && action == input::ACTION_RELEASE && std::exchange(focus_pick_consumed_press_, false))
+            return;
+        if (focus_pick_pending_ && is_left_button && action == input::ACTION_PRESS &&
+            input_router_ && input_router_->pointerTarget(x, y) == input::InputTarget::Viewport && isInViewport(x, y)) {
+            auto* rendering = services().renderingOrNull();
+            auto* viewer = lfs::python::get_visualizer();
+            if (!rendering || !rendering->apertureAvailable() ||
+                !rendering->getSettings().depth_of_field) {
+                focus_pick_pending_ = false;
+            } else {
+                focus_pick_consumed_press_ = true;
+                const auto point = unprojectScreenPoint(x, y, std::numeric_limits<float>::quiet_NaN());
+                if (!Viewport::isValidWorldPosition(point))
+                    return;
+                auto settings = rendering->getSettings();
+                settings.focus_point = point;
+                settings.focus_point_locked = true;
+                rendering->updateSettings(settings, DirtyFlag::CAMERA);
+                focus_pick_pending_ = false;
+                if (viewer)
+                    viewer->projectMarkSessionChapterCommitted("VIEW");
+                return;
+            }
+        }
         // A left release ends a value drag wherever the hidden pointer is.
         if (action == input::ACTION_RELEASE && is_left_button)
             endValueDrag();
@@ -2074,6 +2100,10 @@ namespace lfs::vis {
         }
         if (physical_key == input::KEY_LEFT_ALT || physical_key == input::KEY_RIGHT_ALT) {
             key_alt_pressed_ = (action != input::ACTION_RELEASE);
+        }
+        if (action == input::ACTION_PRESS && logical_key == input::KEY_ESCAPE && focus_pick_pending_) {
+            focus_pick_pending_ = false;
+            return;
         }
         if (action == input::ACTION_PRESS && logical_key == input::KEY_ESCAPE && isValueDragActive()) {
             cancelValueDrag(true);
@@ -4593,6 +4623,9 @@ namespace lfs::vis {
                 return world;
             }
         }
+
+        if (!std::isfinite(fallback_distance))
+            return glm::vec3(fallback_distance);
 
         const glm::vec3 fallback_world =
             projection_viewport.unprojectPixel(

@@ -142,3 +142,22 @@ def test_camera_navigation_and_reference_restoration(comparison):
     restored = _image(endpoint)
     assert ImageChops.difference(_reference(first), _reference(second)).getbbox() is not None
     assert ImageChops.difference(first, restored).getbbox() is None
+
+
+def test_depth_of_field_is_unavailable_in_gt_comparison(comparison):
+    from PIL import ImageChops
+
+    endpoint = comparison
+    _settings(endpoint, render_scale=1.0, scene_upscaler="native", scene_upscaler_preset="native")
+    baseline = _image(endpoint)
+    try:
+        _python(endpoint, "lf.get_render_settings().focus_distance = 1.0\n"
+                          "lf.get_render_settings().aperture_radius = 1.0\n"
+                          "lf.get_render_settings().depth_of_field = True")
+        requested = _image(endpoint)
+        _python(endpoint, "assert lf.ui.is_gt_comparison_active()\n"
+                          "assert lf.get_render_settings().depth_of_field\n"
+                          "assert not lf.viewport_depth_of_field_available()")
+        assert ImageChops.difference(baseline, requested).getbbox() is None
+    finally:
+        _python(endpoint, "lf.get_render_settings().depth_of_field = False")

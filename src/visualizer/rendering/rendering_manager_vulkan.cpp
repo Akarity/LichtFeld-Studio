@@ -1098,7 +1098,10 @@ namespace lfs::vis {
             const std::shared_ptr<const lfs::core::SkyboxSHSnapshot>& learned_skybox) {
             RenderingManager::VulkanMeshFrame frame;
             const auto vp_data = frame_ctx.makeViewportData();
-            frame.view_projection = vp_data.getProjectionMatrix() * vp_data.getViewMatrix();
+            frame.depth_blit.near_plane = lfs::rendering::DEFAULT_NEAR_PLANE;
+            frame.depth_blit.far_plane = lfs::rendering::DEFAULT_FAR_PLANE;
+            frame.view_projection = vp_data.getProjectionMatrix(frame.depth_blit.near_plane, frame.depth_blit.far_plane) *
+                                    vp_data.getViewMatrix();
             frame.camera_position = vp_data.translation;
             if (!frame_ctx.scene_state.meshes.empty()) {
                 frame.depth_view = settings.depth_view;
@@ -2600,6 +2603,25 @@ namespace lfs::vis {
         }
 
         DirtyMask frame_dirty = dirty_mask_.exchange(0);
+        const bool aperture_available = context.on_screen && context.aperture_allowed &&
+                                        context.vulkan_context && context.vulkan_context->canCopyActiveSceneColor() &&
+                                        context.vulkan_context->canSampleSceneDepth() &&
+                                        !context.deterministic_export && !context.preparing_import && !is_training &&
+                                        scene_manager && !scene_manager->hasDataset() &&
+                                        !frame_settings.orthographic && !frame_settings.equirectangular &&
+                                        !frame_settings.depth_view && !frame_settings.normal_view && !frame_settings.point_cloud_mode &&
+                                        !frame_settings.show_rings && !frame_settings.show_center_markers &&
+                                        lfs::rendering::isVkSplatBackend(frame_settings.raster_backend) &&
+                                        frame_settings.scene_upscaler == "native" &&
+                                        frame_settings.split_view_mode == SplitViewMode::Disabled &&
+                                        frame_settings.transparency_mode == lfs::rendering::GaussianTransparencyMode::AlphaBlend &&
+                                        !has_point_cloud && (has_meshes || has_visible_gaussian_model);
+        const bool aperture_eligible = aperture_available && frame_settings.depth_of_field &&
+                                       frame_settings.aperture_radius > 0.0f;
+        if (context.on_screen) {
+            aperture_available_ = aperture_available;
+            aperture_enabled_ = aperture_eligible;
+        }
         if (vksplat_viewport_renderer_) {
             vksplat_viewport_renderer_->invalidateStochasticHistory(frame_dirty);
             vksplat_viewport_renderer_->setCameraNavigating(
@@ -4775,6 +4797,12 @@ namespace lfs::vis {
             }
         } else if (has_visible_gaussian_model && hasRenderableGaussians(model)) {
             auto request = buildViewportRenderRequest(frame_ctx, render_size);
+            if (aperture_eligible) {
+                // The filter reads every pixel, unlike the frustum and picking
+                // paths which can restrict HiGS depth replay to selected tiles.
+                request.require_exact_depth = true;
+                request.exact_depth_sample_mask.clear();
+            }
             request.raster_backend =
                 lfs::rendering::normalizeViewerRasterBackend(request.raster_backend, request.gut);
             request.gut = lfs::rendering::isGutBackend(request.raster_backend);
@@ -5023,16 +5051,24 @@ namespace lfs::vis {
                                     learned_skybox);
                                 populate_split_mesh_panels(mesh_frame);
                                 if (render_result.depth_image_view != VK_NULL_HANDLE) {
+                                    mesh_frame.aperture_depth_ready = render_result.full_exact_depth;
                                     mesh_frame.depth_blit.external_image_view = render_result.depth_image_view;
                                     mesh_frame.depth_blit.external_image_generation = render_result.depth_generation;
                                     mesh_frame.depth_blit.depth_is_ndc = false;
                                     mesh_frame.depth_blit.flip_y = render_result.flip_y;
-                                    mesh_frame.depth_blit.near_plane = request.frame_view.near_plane > 0.0f
-                                                                           ? request.frame_view.near_plane
-                                                                           : 0.1f;
-                                    mesh_frame.depth_blit.far_plane = request.frame_view.far_plane > 0.0f
-                                                                          ? request.frame_view.far_plane
-                                                                          : 1000.0f;
+                                    // View-space splat depth can be projected into the mesh attachment's
+                                    // clip range without changing the splat renderer's culling range.
+                                    if (mesh_frame.items.empty()) {
+                                        const float near_plane = request.frame_view.near_plane;
+                                        const float far_plane = request.frame_view.far_plane;
+                                        if (std::isfinite(near_plane) && near_plane > 0.0f) {
+                                            mesh_frame.depth_blit.near_plane = near_plane;
+                                        }
+                                        mesh_frame.depth_blit.far_plane =
+                                            std::isfinite(far_plane) && far_plane > mesh_frame.depth_blit.near_plane
+                                                ? far_plane
+                                                : 1000.0f;
+                                    }
                                     const glm::ivec2 depth_valid = render_result.size;
                                     const glm::ivec2 depth_alloc =
                                         render_result.alloc_size.x > 0 && render_result.alloc_size.y > 0

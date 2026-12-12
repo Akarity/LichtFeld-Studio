@@ -997,6 +997,21 @@ namespace lfs::vis {
                     std::make_shared<const std::filesystem::path>(sanitized_settings.environment_map_path);
             }
             settings_ = sanitized_settings;
+            settings_.focus_falloff = std::isfinite(settings_.focus_falloff)
+                ? std::clamp(settings_.focus_falloff, 0.0f, 100.0f) : 65.0f;
+            settings_.focus_transition = std::isfinite(settings_.focus_transition)
+                ? std::clamp(settings_.focus_transition, 0.0f, 20.0f) : 1.0f;
+            if (!std::isfinite(settings_.focus_point.x) || !std::isfinite(settings_.focus_point.y) ||
+                !std::isfinite(settings_.focus_point.z)) {
+                settings_.focus_point_locked = false;
+                settings_.focus_point = glm::vec3(0.0f);
+            }
+            settings_.focus_distance = std::isfinite(settings_.focus_distance)
+                                           ? std::clamp(settings_.focus_distance, 0.01f, 100000.0f)
+                                           : 3.0f;
+            settings_.aperture_radius = std::isfinite(settings_.aperture_radius)
+                                            ? std::clamp(settings_.aperture_radius, 0.0f, 1.0f)
+                                            : 0.01f;
             const bool gut_toggle_only =
                 settings_.raster_backend == previous_backend && settings_.gut != previous_gut;
             settings_.raster_backend = gut_toggle_only

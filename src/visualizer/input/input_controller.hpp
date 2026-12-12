@@ -48,6 +48,9 @@ namespace lfs::vis {
 
     class LFS_VIS_API InputController {
     public:
+        void beginFocusPick() { focus_pick_pending_ = true; }
+        void cancelFocusPick() { focus_pick_pending_ = false; }
+        [[nodiscard]] bool focusPickPending() const { return focus_pick_pending_; }
         enum class CameraNavigationMode {
             Orbit,
             Trackball,
@@ -307,6 +310,8 @@ namespace lfs::vis {
         void resetSplitPanelFocus();
         [[nodiscard]] Viewport& activeKeyboardViewport();
         [[nodiscard]] const Viewport& activeKeyboardViewport() const;
+        bool focus_pick_pending_ = false;
+        bool focus_pick_consumed_press_ = false;
         glm::vec3 unprojectScreenPoint(double x, double y, float fallback_distance = 5.0f) const;
         std::pair<glm::vec3, glm::vec3> computePickRay(double x, double y) const;
         input::ToolMode getCurrentToolMode() const;

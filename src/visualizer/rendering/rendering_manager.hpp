@@ -107,6 +107,7 @@ namespace lfs::vis {
             bool preparing_import = false;
             core::Uuid provisional_import_node;
             bool on_screen = false; // the viewer shows the frame, so its custom effects count as displayed
+            bool aperture_allowed = false;
         };
 
         struct VulkanFrameResult {
@@ -309,6 +310,8 @@ namespace lfs::vis {
         // Seconds until an over-budget navigation render may run (camera at
         // rest); +inf when no settle is pending.
         [[nodiscard]] double secondsUntilCameraSettle() const;
+        [[nodiscard]] bool apertureAvailable() const { return aperture_available_; }
+        [[nodiscard]] bool apertureEnabled() const { return aperture_enabled_; }
         // Re-arms a parked passive training refresh once its render can claim the arena.
         void pollParkedArenaRetry();
         [[nodiscard]] bool hasParkedArenaRetry() const { return parked_arena_retry_ != 0; }
@@ -750,6 +753,7 @@ namespace lfs::vis {
             std::vector<lfs::vis::VulkanMeshViewportPanel> panels;
             lfs::vis::VulkanEnvironmentParams environment;
             lfs::vis::VulkanDepthBlitParams depth_blit;
+            bool aperture_depth_ready = false;
             lfs::vis::VulkanSplitViewParams split_view;
             std::optional<GTComparisonGuideCamera> gt_camera;
         };
@@ -1078,6 +1082,8 @@ namespace lfs::vis {
         DirtyMask parked_arena_retry_ = 0;
         // Over-budget navigation: render when the camera has rested.
         bool camera_settle_pending_ = false;
+        bool aperture_available_ = false;
+        bool aperture_enabled_ = false;
         glm::mat3 last_navigation_rotation_{1.0f};
         glm::vec3 last_navigation_translation_{0.0f};
         bool navigation_pose_valid_ = false;

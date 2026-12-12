@@ -637,6 +637,14 @@ namespace lfs::vis::project {
         const auto& render_settings_fields() {
             static const std::vector<JsonField<RenderSettings>> fields{
                 required_field("focal_length_mm", &RenderSettings::focal_length_mm),
+                optional_field("depth_of_field", &RenderSettings::depth_of_field),
+                optional_field("focus_distance", &RenderSettings::focus_distance),
+                optional_field("focus_transition", &RenderSettings::focus_transition),
+                optional_field("focus_falloff", &RenderSettings::focus_falloff),
+                optional_field("show_focus_point", &RenderSettings::show_focus_point),
+                optional_field("focus_point_locked", &RenderSettings::focus_point_locked),
+                optional_vec3_field("focus_point", &RenderSettings::focus_point),
+                optional_field("aperture_radius", &RenderSettings::aperture_radius),
                 required_field("scaling_modifier", &RenderSettings::scaling_modifier),
                 required_field("antialiasing", &RenderSettings::antialiasing),
                 required_field("mip_filter", &RenderSettings::mip_filter),

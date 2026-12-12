@@ -4764,6 +4764,9 @@ namespace lfs::vis::gui {
                     rendering_manager.setPivotAnimationEndTime(
                         std::chrono::steady_clock::now() + std::chrono::milliseconds(remaining_ms));
                 }
+                if (rendering_manager.apertureAvailable() && settings.depth_of_field &&
+                    settings.focus_point_locked && settings.show_focus_point)
+                    appendPivotShaderOverlay(params, panel, settings, settings.focus_point, 1.0f);
                 if (settings.show_pivot || pivot_animation_active) {
                     const float opacity = settings.show_pivot
                                               ? 1.0f
@@ -6745,11 +6748,16 @@ namespace lfs::vis::gui {
             params.mesh_panels = std::move(mesh_frame.panels);
             params.environment = std::move(mesh_frame.environment);
             params.depth_blit = std::move(mesh_frame.depth_blit);
+            const auto aperture_depth_view = params.depth_blit.external_image_view;
+            const auto aperture_depth_generation = params.depth_blit.external_image_generation;
             params.split_view = std::move(mesh_frame.split_view);
             // Late bind: interop-owned scene / depth-blit / split-view fields. Must
             // run after params.split_view is populated (split stitching is gated on
             // params.split_view.enabled).
             rendering_manager->bindViewportInteropParams(params, frame_slot, export_locked);
+            params.aperture_depth_ready = mesh_frame.aperture_depth_ready &&
+                                          aperture_depth_view == params.depth_blit.external_image_view &&
+                                          aperture_depth_generation == params.depth_blit.external_image_generation;
         }
 
         // Use the same window-relative snapshot as cursor selection and hit tests.
@@ -9005,6 +9013,24 @@ namespace lfs::vis::gui {
                                                       : gizmo_manager_.viewportGizmoHover(input.mouse_x, input.mouse_y);
                 }
                 bool viewport_pass_ready = false;
+                auto* aperture_renderer = viewer_ ? viewer_->getRenderingManager() : nullptr;
+                if (aperture_renderer && !viewer_->hasActiveSceneCaptureJob() &&
+                    !app_store().vr_state.get().active) {
+                    viewport_params.aperture_frame = &frame;
+                    viewport_params.aperture_enabled = aperture_renderer->apertureEnabled() &&
+                                                       !viewport_params.split_view.enabled &&
+                                                       frame.sampled_depth_view != VK_NULL_HANDLE &&
+                                                       (viewport_params.external_scene_image_view == VK_NULL_HANDLE ||
+                                                        viewport_params.aperture_depth_ready);
+                    if (viewport_params.aperture_enabled) {
+                        const auto settings = aperture_renderer->getSettings();
+                        viewport_params.aperture_focus_distance = viewer_->effectiveFocusDistance(settings);
+                        viewport_params.aperture_radius = settings.aperture_radius;
+                        viewport_params.aperture_focus_transition = settings.focus_transition;
+                        viewport_params.aperture_focus_falloff = settings.focus_falloff / 100.0f;
+                        viewport_params.aperture_focal_length = settings.focal_length_mm;
+                    }
+                }
                 if (!vulkan_viewport_pass_) {
                     vulkan_viewport_pass_ = std::make_unique<VulkanViewportPass>();
                 }
@@ -9044,7 +9070,8 @@ namespace lfs::vis::gui {
                 }
                 {
                     LOG_TIMER("gui_render.rmlui_record");
-                    if (rmlui_manager_.beginVulkanFrame(frame.command_buffer,
+                    if (vulkan_context->hasActiveRendering() &&
+                        rmlui_manager_.beginVulkanFrame(frame.command_buffer,
                                                         frame.extent,
                                                         frame.swapchain_image,
                                                         frame.swapchain_image_view,

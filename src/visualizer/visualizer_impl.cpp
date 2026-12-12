@@ -81,6 +81,17 @@
 
 namespace lfs::vis {
 
+    float VisualizerImpl::effectiveFocusDistance(const RenderSettings& settings) const {
+        if (settings.focus_point_locked) {
+            const float distance = glm::dot(settings.focus_point - viewport_.getTranslation(),
+                                            rendering::cameraForward(viewport_.getRotationMatrix()));
+            if (std::isfinite(distance)) {
+                return std::max(distance, 0.01f);
+            }
+        }
+        return settings.focus_distance;
+    }
+
     using namespace lfs::core::events;
 
     namespace ErrModalKeys = lichtfeld::Strings::ErrorModal;
@@ -3099,7 +3110,13 @@ namespace lfs::vis {
             .viewport_region = has_viewport_region ? &viewport_region : nullptr,
             .scene_manager = scene_manager_.get(),
             .vulkan_context = window_manager_->getVulkanContext(),
-            .on_screen = true};
+            .on_screen = true,
+            .aperture_allowed = !vr_active_ && !hasActiveSceneCaptureJob()};
+
+        if (input_controller_ && input_controller_->focusPickPending() &&
+            (!context.aperture_allowed || !context.settings.depth_of_field || !rendering_manager_->apertureAvailable())) {
+            input_controller_->cancelFocusPick();
+        }
 
         if (gui_manager_) {
             rendering_manager_->setCropboxGizmoActive(gui_manager_->gizmo().isCropboxGizmoActive());

@@ -26,12 +26,14 @@
 #include "rendering/rendering.hpp"
 #include "scene/scene_render_state.hpp"
 #include "visualizer/internal/viewport.hpp"
+#include "visualizer/input/input_controller.hpp"
 #include "visualizer/ipc/render_settings_convert.hpp"
 #include "visualizer/ipc/view_context.hpp"
 #include "visualizer/post_work_utils.hpp"
 #include "visualizer/rendering/rendering_manager.hpp"
 #include "visualizer/rendering/viewport_appearance_correction.hpp"
 #include "visualizer/visualizer.hpp"
+#include "visualizer/visualizer_impl.hpp"
 
 #include <algorithm>
 #include <array>
@@ -99,6 +101,30 @@ namespace lfs::python {
                 .image = PyTensor(std::move(*image), true),
                 .screen_positions = std::move(screen_pos),
             };
+        }
+
+        template <class ResultType, class Operation>
+        ResultType onFocusViewerThread(ResultType cancelled, Operation operation) {
+            auto* viewer = dynamic_cast<vis::VisualizerImpl*>(get_visualizer());
+            if (!viewer) {
+                return cancelled;
+            }
+            if (viewer->isOnViewerThread()) {
+                return operation(*viewer);
+            }
+            if (!viewer->acceptsPostedWork()) {
+                return cancelled;
+            }
+            nb::gil_scoped_release release;
+            return vis::post_work_and_wait(
+                [viewer](vis::Visualizer::WorkItem work) { return viewer->postWork(std::move(work)); },
+                [viewer, operation = std::move(operation)] { return operation(*viewer); },
+                [cancelled] { return cancelled; });
+        }
+
+        bool viewportFocusAvailable(const vis::VisualizerImpl& viewer) {
+            const auto* rendering = viewer.getRenderingManager();
+            return rendering && !viewer.hasActiveSceneCaptureJob() && rendering->apertureAvailable();
         }
 
         [[nodiscard]] std::optional<vis::ViewportRender> captureViewportRenderThreadSafe() {
@@ -826,6 +852,15 @@ namespace lfs::python {
 
         // View Settings
         add_float(&Proxy::focal_length_mm, "focal_length_mm", "Focal Length", "Focal length in mm", 35.0, 10.0, 200.0);
+        add_bool(&Proxy::depth_of_field, "depth_of_field", "Depth of Field", "Apply depth-aware blur to the viewport", false);
+        add_bool(&Proxy::focus_point_locked, "focus_point_locked", "Lock Focus Point", "Keep the picked scene point in focus", false);
+        group.properties.back().flags = core::prop::PROP_READONLY;
+        group.properties.back().setter = {};
+        add_float(&Proxy::focus_distance, "focus_distance", "Focus Distance", "Focus distance in scene units", 3.0, 0.01, 100000.0);
+        add_float(&Proxy::focus_transition, "focus_transition", "In-Focus Range", "Total width of the sharp depth range in scene units", 1.0, 0.0, 20.0);
+        add_float(&Proxy::focus_falloff, "focus_falloff", "Focus Falloff Softness", "Softness of the transition from sharp to blurred, in percent", 65.0, 0.0, 100.0);
+        add_bool(&Proxy::show_focus_point, "show_focus_point", "Show Focus Point", "Show the locked focus point in the viewport", true);
+        add_float(&Proxy::aperture_radius, "aperture_radius", "Aperture Radius", "Aperture radius in scene units", 0.01, 0.0, 1.0);
         add_int_enum(&Proxy::sh_degree, "sh_degree", "SH Degree", "Spherical harmonics degree",
                      {{"0", "0", 0}, {"1", "1", 1}, {"2", "2", 2}, {"3", "3", 3}}, 3);
         add_bool(&Proxy::equirectangular, "equirectangular", "Equirectangular", "Equirectangular projection mode",
@@ -2003,6 +2038,55 @@ Args:
             .def("__dir__", &PyRenderSettings::python_dir);
 
         m.def("get_render_settings", &get_render_settings);
+        m.def("viewport_depth_of_field_available", [] {
+            return onFocusViewerThread(false, [](const vis::VisualizerImpl& viewer) {
+                return viewportFocusAvailable(viewer);
+            });
+        });
+        m.def("begin_viewport_focus_pick", [] {
+            onFocusViewerThread(false, [](vis::VisualizerImpl& viewer) {
+                auto* input = viewer.getInputController();
+                if (!input || !viewportFocusAvailable(viewer) ||
+                    !viewer.getRenderingManager()->getSettings().depth_of_field) {
+                    return false;
+                }
+                input->beginFocusPick();
+                return true;
+            });
+        });
+        m.def("release_viewport_focus_point", [] {
+            onFocusViewerThread(false, [](vis::VisualizerImpl& viewer) {
+                auto* renderer = viewer.getRenderingManager();
+                if (!renderer) {
+                    return false;
+                }
+                auto settings = renderer->getSettings();
+                if (!settings.focus_point_locked) {
+                    return false;
+                }
+                settings.focus_distance = viewer.effectiveFocusDistance(settings);
+                settings.focus_point_locked = false;
+                if (!renderer->updateSettingsFromUser(settings)) {
+                    return false;
+                }
+                viewer.projectMarkSessionChapterCommitted("VIEW");
+                return true;
+            });
+        }, "Release the viewport focus point, preserving the current focus distance.");
+        m.def("viewport_focus_distance", [] {
+            return onFocusViewerThread(std::optional<float>{}, [](const vis::VisualizerImpl& viewer) -> std::optional<float> {
+                if (!viewportFocusAvailable(viewer)) {
+                    return std::nullopt;
+                }
+                return viewer.effectiveFocusDistance(viewer.getRenderingManager()->getSettings());
+            });
+        }, "Get the viewport focus distance along the camera axis, in scene units.");
+        m.def("viewport_focus_pick_pending", [] {
+            return onFocusViewerThread(false, [](const vis::VisualizerImpl& viewer) {
+                const auto* input = viewer.getInputController();
+                return input && input->focusPickPending();
+            });
+        });
         m.def("get_lod_stats", &get_lod_stats,
               "Get LOD statistics: {enabled, selected, budget, levels:[{level, count}, ...]}");
     }

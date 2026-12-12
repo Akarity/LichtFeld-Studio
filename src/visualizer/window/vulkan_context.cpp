@@ -15,6 +15,7 @@
 #include "core/user_paths.hpp"
 #include "diagnostics/vram_profiler.hpp"
 #include "rendering/vulkan_wait.hpp"
+#include "vulkan_barrier2.hpp"
 #include "vulkan_result.hpp"
 
 #include <algorithm>
@@ -1404,6 +1405,8 @@ namespace lfs::vis {
                                     : VK_NULL_HANDLE;
         frame.swapchain_image_view = swapchain_image_views_[image_index];
         frame.depth_stencil_image_view = depth_stencil.view;
+        frame.depth_stencil_image = depth_stencil.image;
+        frame.sampled_depth_view = depth_stencil.sampled_view;
         frame.extent = render_extent;
         frame_active_ = true;
         frame_rendering_active_ = true;
@@ -1765,6 +1768,45 @@ namespace lfs::vis {
                              scene_capture_staging_.allocation);
         }
         scene_capture_staging_ = {};
+    }
+
+    void VulkanContext::transitionActiveSceneDepth(const Frame& frame, const bool for_sampling) {
+        image_barriers_.transitionImage(frame.command_buffer, frame.depth_stencil_image, swapchain_epoch_,
+                                        depthStencilAspectMask(), for_sampling ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
+    }
+
+    bool VulkanContext::copyActiveSceneColor(const Frame& frame,
+                                             const VkRect2D& rect,
+                                             const VkImage destination, const VkImageLayout old_layout) {
+        if (!frame_active_ || frame.swapchain_image == VK_NULL_HANDLE || destination == VK_NULL_HANDLE ||
+            frame.swapchain_image_view == VK_NULL_HANDLE || frame.depth_stencil_image_view == VK_NULL_HANDLE ||
+            frame.image_index != active_image_index_ || rect.offset.x < 0 || rect.offset.y < 0 ||
+            rect.extent.width == 0 || rect.extent.height == 0 ||
+            uint64_t(rect.offset.x) + rect.extent.width > frame.extent.width ||
+            uint64_t(rect.offset.y) + rect.extent.height > frame.extent.height) {
+            return false;
+        }
+        const auto cmd = frame.command_buffer;
+        if (!finishActiveRendering(cmd)) {
+            return false;
+        }
+        cmdImageBarrier2(cmd, destination, VK_IMAGE_ASPECT_COLOR_BIT,
+                         old_layout, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                         old_layout == VK_IMAGE_LAYOUT_UNDEFINED ? VK_PIPELINE_STAGE_2_NONE : VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+                         old_layout == VK_IMAGE_LAYOUT_UNDEFINED ? VK_ACCESS_2_NONE : VK_ACCESS_2_SHADER_READ_BIT,
+                         VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
+        image_barriers_.transitionImage(cmd, frame.swapchain_image, swapchain_epoch_,
+                                        VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+        VkImageCopy copy{};
+        copy.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        copy.dstSubresource = copy.srcSubresource;
+        copy.srcOffset = {rect.offset.x, rect.offset.y, 0};
+        copy.extent = {rect.extent.width, rect.extent.height, 1};
+        vkCmdCopyImage(cmd, frame.swapchain_image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                       destination, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
+        image_barriers_.transitionImage(cmd, frame.swapchain_image, swapchain_epoch_,
+                                        VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+        return true;
     }
 
     bool VulkanContext::recordSceneCapture(const VkCommandBuffer command_buffer,
@@ -4946,6 +4988,12 @@ namespace lfs::vis {
         image_info.tiling = VK_IMAGE_TILING_OPTIMAL;
         image_info.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
         image_info.usage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
+        VkFormatProperties format_props{};
+        vkGetPhysicalDeviceFormatProperties(physical_device_, depth_stencil_format_, &format_props);
+        const bool sampled_depth =
+            (format_props.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT) != 0;
+        if (sampled_depth)
+            image_info.usage |= VK_IMAGE_USAGE_SAMPLED_BIT;
         image_info.samples = VK_SAMPLE_COUNT_1_BIT;
         image_info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
 
@@ -4970,6 +5018,8 @@ namespace lfs::vis {
                     vkDestroyImageView(device_, resource.view, nullptr);
                     resource.view = VK_NULL_HANDLE;
                 }
+                if (resource.sampled_view != VK_NULL_HANDLE)
+                    vkDestroyImageView(device_, resource.sampled_view, nullptr);
                 if (resource.image != VK_NULL_HANDLE) {
                     vmaDestroyImage(allocator_, resource.image, resource.allocation);
                     resource.image = VK_NULL_HANDLE;
@@ -5015,6 +5065,17 @@ namespace lfs::vis {
                                 resource.view,
                                 "swapchain.depth[{}].view",
                                 i);
+            if (sampled_depth) {
+                auto sampled_view_info = view_info;
+                sampled_view_info.subresourceRange.aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT;
+                result = vkCreateImageView(device_, &sampled_view_info, nullptr, &resource.sampled_view);
+                if (result != VK_SUCCESS) {
+                    destroy_created();
+                    return setVkFailure(std::format("vkCreateImageView(sampled viewport depth {}) failed: {}", i,
+                                                    vkResultToString(result)),
+                                        result);
+                }
+            }
 
             image_barriers_.registerImage(resource.image,
                                           swapchain_epoch_,
@@ -5337,6 +5398,8 @@ namespace lfs::vis {
         destroySceneCaptureStaging();
 
         for (DepthStencilResource& resource : depth_stencil_resources_) {
+            if (resource.sampled_view != VK_NULL_HANDLE)
+                vkDestroyImageView(device_, resource.sampled_view, nullptr);
             const auto resource_index = static_cast<std::size_t>(&resource - depth_stencil_resources_.data());
             recordCurrentVulkanBytes("vulkan.swapchain.depth_stencil",
                                      std::format("frame#{}", resource_index),

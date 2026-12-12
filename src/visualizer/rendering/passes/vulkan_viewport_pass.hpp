@@ -11,6 +11,7 @@
 #include "vulkan_environment_pass.hpp"
 #include "vulkan_mesh_pass.hpp"
 #include "vulkan_split_view_pass.hpp"
+#include "window/vulkan_context.hpp"
 
 #include <array>
 #include <cstddef>
@@ -123,6 +124,14 @@ namespace lfs::vis {
 
     struct VulkanViewportPassParams {
         std::size_t frame_slot = 0;
+        const VulkanContext::Frame* aperture_frame = nullptr;
+        bool aperture_enabled = false;
+        bool aperture_depth_ready = false;
+        float aperture_focus_distance = 1.0f;
+        float aperture_radius = 0.0f;
+        float aperture_focus_transition = 1.0f;
+        float aperture_focus_falloff = 0.65f;
+        float aperture_focal_length = 35.0f;
         glm::vec2 viewport_pos{0.0f, 0.0f};
         glm::vec2 viewport_size{0.0f, 0.0f};
         glm::vec2 framebuffer_scale{1.0f, 1.0f};

@@ -31,6 +31,64 @@
         </label>
       </div>
     </div>
+    <div class="section-header text-accent" id="hdr-depth-of-field" data-if="depth_of_field_available" data-event-click="toggle_section('depth_of_field')">
+      <span class="section-arrow text-accent" id="arrow-depth-of-field">▶</span>
+      <span class="text-accent">{{label_depth_of_field}}</span>
+    </div>
+    <div class="section-content collapsed" id="sec-depth-of-field" data-if="depth_of_field_available">
+        <div class="setting-row setting-row--aligned" data-tooltip="tooltip.depth_of_field">
+          <span class="setting-row__label-col" data-reset-prop="depth_of_field">@tr:main_panel.enable_dof</span>
+          <label class="setting-row__control-col setting-row__control-col--checkbox">
+            <input type="checkbox" data-checked="depth_of_field" />
+          </label>
+        </div>
+        <div class="rendering-dof" data-if="depth_of_field">
+          <button class="btn btn--secondary btn--full" data-event-click="begin_viewport_focus_pick" data-tooltip="tooltip.focus_on_pivot">@tr:main_panel.focus_on_pivot</button>
+          <div class="rendering-dof__hint text-disabled" data-if="focus_pick_pending">@tr:main_panel.focus_pick_pending</div>
+          <div class="setting-row setting-row--aligned" data-if="focus_point_locked" data-tooltip="tooltip.show_focus_point">
+            <span class="setting-row__label-col">{{label_show_focus_point}}</span>
+            <label class="setting-row__control-col setting-row__control-col--checkbox">
+              <input type="checkbox" data-checked="show_focus_point" />
+            </label>
+          </div>
+          <button class="btn btn--secondary btn--full" data-if="focus_point_locked" data-event-click="release_viewport_focus_point">@tr:main_panel.release_focus_point</button>
+          <div class="setting-row setting-row--aligned rendering-dof__slider" data-if="focus_point_locked" data-tooltip="tooltip.focus_distance">
+            <span class="setting-row__label-col">{{label_focus_distance}}</span>
+            <div class="setting-row__control-col setting-row__control-col--fill">
+              <span class="text-disabled">{{locked_focus_distance}}</span>
+            </div>
+          </div>
+          <div class="setting-row setting-row--aligned rendering-dof__slider" data-if="!focus_point_locked" data-tooltip="tooltip.focus_distance">
+            <span class="setting-row__label-col" data-reset-prop="focus_distance">{{label_focus_distance}}</span>
+            <div class="setting-row__control-col setting-row__control-col--slider">
+              <input type="range" class="setting-slider" data-value="focus_distance" min="0.01" max="100000" step="0.01" />
+              <span class="slider-value">{{focus_distance | format_float(2)}}</span>
+            </div>
+          </div>
+          <div class="setting-row setting-row--aligned rendering-dof__slider" data-tooltip="tooltip.aperture_radius">
+            <span class="setting-row__label-col" data-reset-prop="aperture_radius">{{label_aperture_radius}}</span>
+            <div class="setting-row__control-col setting-row__control-col--slider">
+              <input type="range" class="setting-slider" data-value="aperture_radius" min="0" max="1" step="0.001" />
+              <span class="slider-value">{{aperture_radius | format_float(3)}}</span>
+            </div>
+          </div>
+          <div class="setting-row setting-row--aligned rendering-dof__slider" data-tooltip="tooltip.focus_transition">
+            <span class="setting-row__label-col" data-reset-prop="focus_transition">{{label_focus_transition}}</span>
+            <div class="setting-row__control-col setting-row__control-col--slider">
+              <input type="range" class="setting-slider" data-value="focus_transition" min="0" max="20" step="0.05" />
+              <span class="slider-value">{{focus_transition | format_float(2)}}</span>
+            </div>
+          </div>
+          <div class="setting-row setting-row--aligned rendering-dof__slider" data-tooltip="tooltip.focus_falloff">
+            <span class="setting-row__label-col" data-reset-prop="focus_falloff">{{label_focus_falloff}} (%)</span>
+            <div class="setting-row__control-col setting-row__control-col--slider">
+              <input type="range" class="setting-slider" data-value="focus_falloff" min="0" max="100" step="1" />
+              <span class="slider-value">{{focus_falloff | format_float(0)}}</span>
+            </div>
+          </div>
+
+        </div>
+    </div>
     <div class="section-header text-accent" id="hdr-quality" data-event-click="toggle_section('quality')">
       <span class="section-arrow text-accent" id="arrow-quality">▶</span>
       <span class="text-accent">{{label_hdr_quality}}</span>

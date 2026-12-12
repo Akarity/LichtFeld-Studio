@@ -145,7 +145,7 @@ namespace lfs::vis {
 
         void record(const ViewportRecordContext& ctx,
                     const VulkanViewportPassParams& params,
-                    const std::function<void()>& restore_viewport_quad_state) {
+                    const std::function<bool()>& restore_viewport_quad_state) {
             // Recording before finalize() would draw passes in registration order, not phase order —
             // a silent z-ordering bug. The driver finalizes once in init().
             LFS_VK_DEBUG_ASSERT(
@@ -163,8 +163,8 @@ namespace lfs::vis {
                 }
                 const ScopedNvtxRange pass_range{e.pass->name(), nvtxColorForPhase(e.pass->phase())};
                 e.pass->record(ctx, params);
-                if (restore_viewport_quad_state) {
-                    restore_viewport_quad_state();
+                if (restore_viewport_quad_state && !restore_viewport_quad_state()) {
+                    return;
                 }
             }
         }

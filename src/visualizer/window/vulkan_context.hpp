@@ -120,6 +120,8 @@ namespace lfs::vis {
             VkImage swapchain_image = VK_NULL_HANDLE;
             VkImageView swapchain_image_view = VK_NULL_HANDLE;
             VkImageView depth_stencil_image_view = VK_NULL_HANDLE;
+            VkImage depth_stencil_image = VK_NULL_HANDLE;
+            VkImageView sampled_depth_view = VK_NULL_HANDLE;
             VkExtent2D extent{};
         };
 
@@ -307,8 +309,22 @@ namespace lfs::vis {
         [[nodiscard]] LFS_VIS_API bool finishActiveRendering(VkCommandBuffer command_buffer);
         [[nodiscard]] LFS_VIS_API bool restartActiveRendering(VkCommandBuffer command_buffer,
                                                               const Frame& frame);
+        // Copies the composed viewport while dynamic rendering is suspended.
+        // Leaves the caller-owned destination in TRANSFER_DST_OPTIMAL.
+        [[nodiscard]] bool copyActiveSceneColor(const Frame& frame,
+                                                const VkRect2D& rect,
+                                                VkImage destination, VkImageLayout old_layout);
+        [[nodiscard]] bool canCopyActiveSceneColor() const {
+            return (swapchain_image_usage_ & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) != 0;
+        }
+        void transitionActiveSceneDepth(const Frame& frame, bool for_sampling);
         [[nodiscard]] LFS_VIS_API bool endFrame();
         [[nodiscard]] bool hasActiveFrame() const noexcept { return frame_active_; }
+        [[nodiscard]] bool hasActiveRendering() const noexcept { return frame_rendering_active_; }
+        [[nodiscard]] bool canSampleSceneDepth() const noexcept {
+            return !depth_stencil_resources_.empty() &&
+                   depth_stencil_resources_.front().sampled_view != VK_NULL_HANDLE;
+        }
         void requestSceneCapture() noexcept {
             scene_capture_requested_.store(true, std::memory_order_release);
         }
@@ -457,6 +473,7 @@ namespace lfs::vis {
         };
 
         struct DepthStencilResource {
+            VkImageView sampled_view = VK_NULL_HANDLE;
             VkImage image = VK_NULL_HANDLE;
             VmaAllocation allocation = VK_NULL_HANDLE;
             VkImageView view = VK_NULL_HANDLE;

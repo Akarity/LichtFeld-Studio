@@ -76,6 +76,14 @@ namespace lfs::vis {
         }
 
         float focal_length_mm = 35.0f;
+        bool depth_of_field = false;
+        float focus_distance = 3.0f;
+        float focus_transition = 1.0f;
+        float focus_falloff = 65.0f;
+        bool show_focus_point = true;
+        bool focus_point_locked = false;
+        std::array<float, 3> focus_point{};
+        float aperture_radius = 0.01f;
         float scaling_modifier = 1.0f;
         bool antialiasing = false;
         bool mip_filter = false;

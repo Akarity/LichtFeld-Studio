@@ -1767,6 +1767,20 @@ class RenderSettings:
 
 def get_render_settings() -> RenderSettings | None: ...
 
+def viewport_depth_of_field_available() -> bool: ...
+
+def begin_viewport_focus_pick() -> None: ...
+
+def release_viewport_focus_point() -> None:
+    """
+    Release the viewport focus point, preserving the current focus distance.
+    """
+
+def viewport_focus_distance() -> float | None:
+    """Get the viewport focus distance along the camera axis, in scene units."""
+
+def viewport_focus_pick_pending() -> bool: ...
+
 def get_lod_stats() -> dict:
     """
     Get LOD statistics: {enabled, selected, budget, levels:[{level, count}, ...]}
