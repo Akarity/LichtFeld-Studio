@@ -304,6 +304,8 @@ namespace lfs::vis {
         }
 
         [[nodiscard]] LFS_VIS_API bool beginFrame(const VkClearValue& clear_value, Frame& frame);
+        [[nodiscard]] LFS_VIS_API bool beginOffscreenFrame(VkExtent2D extent, const VkClearValue& clear_value, Frame& frame);
+        void discardOffscreenFrame();
         // Dynamic rendering must be closed while external-image layout barriers
         // are recorded. These helpers bracket that interop window.
         [[nodiscard]] LFS_VIS_API bool finishActiveRendering(VkCommandBuffer command_buffer);
@@ -336,6 +338,7 @@ namespace lfs::vis {
         }
         [[nodiscard]] LFS_VIS_API bool recordSceneCapture(VkCommandBuffer command_buffer,
                                                           const Frame& frame);
+        [[nodiscard]] bool supportsFrameReadback() const;
         [[nodiscard]] LFS_VIS_API std::expected<WindowCapture, std::string> captureAndEndActiveFrameRgba(
             bool scene_before_overlays = false);
         [[nodiscard]] bool waitForNextFrameSlot();
@@ -488,6 +491,9 @@ namespace lfs::vis {
                              VkSwapchainKHR old_swapchain = VK_NULL_HANDLE);
         bool createImageViews();
         bool createDepthStencilResources();
+        bool prepareOffscreenTargets(VkExtent2D extent);
+        void destroyOffscreenTargets();
+        void beginFrameRendering(const Frame& frame, const VkClearValue* clear_value);
         bool createCommandPool();
         bool createCommandBuffers();
         bool createSyncObjects();
@@ -629,6 +635,11 @@ namespace lfs::vis {
         std::chrono::steady_clock::time_point framebuffer_resize_last_change_{};
         std::chrono::steady_clock::time_point framebuffer_resize_last_recreate_{};
         bool frame_active_ = false;
+        bool offscreen_frame_ = false;
+        Frame offscreen_target_{};
+        VmaAllocation offscreen_color_allocation_ = VK_NULL_HANDLE;
+        VmaAllocation offscreen_depth_allocation_ = VK_NULL_HANDLE;
+        std::uint64_t offscreen_last_submit_ = 0;
         bool frame_rendering_active_ = false;
         std::atomic_bool scene_capture_requested_{false};
         struct SceneCaptureStaging {
@@ -638,6 +649,8 @@ namespace lfs::vis {
             std::uint32_t image_index = 0;
         } scene_capture_staging_;
         void destroySceneCaptureStaging();
+        std::array<SceneCaptureStaging, kFramesInFlight> capture_waiting_for_fence_{};
+        void retireCaptureStaging(std::size_t frame_slot);
         bool frame_suboptimal_ = false;
         // Phase 7B: owner quarantine latch (10 s policy) shared by the six UI waits.
         std::atomic<bool> gpu_wait_quarantined_{false};
