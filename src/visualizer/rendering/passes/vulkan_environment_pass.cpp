@@ -66,8 +66,13 @@ namespace lfs::vis {
         struct SkyboxShUbo {
             float coeffs[lfs::core::kSkyboxShMaxCoeffs][4];
             std::int32_t meta[4]; // x = degree (0..3)
+            glm::vec4 profile;
+            glm::vec4 shape;
+            glm::vec4 camera_position;
+            glm::vec4 solid_color;
+            glm::vec4 camera_axes[3];
         };
-        static_assert(sizeof(SkyboxShUbo) == 272);
+        static_assert(sizeof(SkyboxShUbo) == 384);
 
         // Pack a float into a 16-bit half-float (IEEE 754 binary16). Avoids dragging in
         // an extra header dep.
@@ -108,10 +113,9 @@ namespace lfs::vis {
             VkImageView bound_view = VK_NULL_HANDLE;
             VkBuffer skybox_ubo = VK_NULL_HANDLE;
             VmaAllocation skybox_ubo_alloc = VK_NULL_HANDLE;
-            bool skybox_ready = false;
-            bool skybox_uploaded = false;
-            int uploaded_skybox_degree = -1;
-            std::array<float, lfs::core::kSkyboxShMaxCoeffs * 3> uploaded_skybox_coeffs{};
+            bool uniform_ready = false;
+            bool analytic_background = false;
+            SkyboxShUbo uploaded{};
         };
         std::vector<FrameDescriptor> frame_descriptors;
         VkPipelineLayout pipeline_layout = VK_NULL_HANDLE;
@@ -521,45 +525,48 @@ namespace lfs::vis {
             descriptor.bound_view = target_view;
         }
 
-        bool uploadSkyboxShUbo(FrameDescriptor& descriptor, const lfs::core::SkyboxSHSnapshot& snap) const {
-            if (descriptor.skybox_ubo == VK_NULL_HANDLE || descriptor.skybox_ubo_alloc == VK_NULL_HANDLE) {
+        bool uploadEnvironment(FrameDescriptor& descriptor, const VulkanEnvironmentParams& params) const {
+            if (descriptor.skybox_ubo == VK_NULL_HANDLE || descriptor.skybox_ubo_alloc == VK_NULL_HANDLE)
                 return false;
-            }
-            if (descriptor.skybox_uploaded &&
-                descriptor.uploaded_skybox_degree == snap.degree &&
-                descriptor.uploaded_skybox_coeffs == snap.coeffs) {
-                return true;
-            }
             SkyboxShUbo ubo{};
-            const int deg = std::clamp(snap.degree, 0, lfs::core::kSkyboxShMaxDegree);
-            const int k_count = lfs::core::skybox_sh_num_coeffs(deg);
-            for (int k = 0; k < k_count; ++k) {
-                ubo.coeffs[k][0] = snap.coeffs[static_cast<std::size_t>(3 * k + 0)];
-                ubo.coeffs[k][1] = snap.coeffs[static_cast<std::size_t>(3 * k + 1)];
-                ubo.coeffs[k][2] = snap.coeffs[static_cast<std::size_t>(3 * k + 2)];
-                ubo.coeffs[k][3] = 0.0f;
+            if (params.skybox_sh) {
+                const auto& snap = *params.skybox_sh;
+                const int deg = std::clamp(snap.degree, 0, lfs::core::kSkyboxShMaxDegree);
+                const int k_count = lfs::core::skybox_sh_num_coeffs(deg);
+                for (int k = 0; k < k_count; ++k)
+                    std::copy_n(snap.coeffs.data() + 3 * k, 3, ubo.coeffs[k]);
+                ubo.meta[0] = deg;
             }
-            ubo.meta[0] = deg;
+            if (params.haze.w > 0.0f) {
+                ubo.profile = params.haze_profile;
+                ubo.shape = params.haze_shape;
+                ubo.camera_position = glm::vec4(params.camera_position, 1.0f);
+                ubo.solid_color = glm::vec4(params.solid_color, 1.0f);
+                // Skybox lookup may use a rotated training basis. Fog always
+                // follows the unrotated camera ray, just like foreground splats.
+                for (int i = 0; i < 3; ++i)
+                    ubo.camera_axes[i] = glm::vec4(params.camera_to_world[i], 0.0f);
+            }
+            if (descriptor.uniform_ready && std::memcmp(&descriptor.uploaded, &ubo, sizeof(ubo)) == 0)
+                return true;
             void* mapped = nullptr;
             const VkResult mr = vmaMapMemory(allocator, descriptor.skybox_ubo_alloc, &mapped);
             if (mr != VK_SUCCESS) {
-                return reportVkFailure("vmaMapMemory(skybox_ubo)", mr, "Skybox SH uniform map failed");
+                return reportVkFailure("vmaMapMemory(skybox_ubo)", mr, "Environment uniform map failed");
             }
             std::memcpy(mapped, &ubo, sizeof(ubo));
             const VkResult fr = vmaFlushAllocation(allocator, descriptor.skybox_ubo_alloc, 0, sizeof(ubo));
             vmaUnmapMemory(allocator, descriptor.skybox_ubo_alloc);
             if (fr != VK_SUCCESS) {
-                return reportVkFailure("vmaFlushAllocation(skybox_ubo)", fr, "Skybox SH uniform flush failed");
+                return reportVkFailure("vmaFlushAllocation(skybox_ubo)", fr, "Environment uniform flush failed");
             }
-            descriptor.uploaded_skybox_degree = snap.degree;
-            descriptor.uploaded_skybox_coeffs = snap.coeffs;
-            descriptor.skybox_uploaded = true;
+            descriptor.uploaded = ubo;
             return true;
         }
 
         [[nodiscard]] bool hasReadySource(const FrameDescriptor& descriptor) const noexcept {
-            return descriptor.skybox_ready ||
-                   (descriptor.bound_view != VK_NULL_HANDLE && descriptor.bound_view != dummy_image_view);
+            return descriptor.uniform_ready && (descriptor.analytic_background ||
+                                                (descriptor.bound_view != VK_NULL_HANDLE && descriptor.bound_view != dummy_image_view));
         }
 
         bool createPipeline(VkFormat color_format, VkFormat depth_format) {
@@ -1168,32 +1175,30 @@ namespace lfs::vis {
                 skybox_tex_ready = false;
                 uploaded_skybox_tex_revision = 0;
                 uploaded_skybox_tex_hash = 0;
-                for (auto& fd : frame_descriptors) {
-                    fd.skybox_ready = false;
-                }
+                for (auto& fd : frame_descriptors)
+                    fd.analytic_background = false;
                 return;
             }
-            if (params.skybox_sh) {
-                if (params.skybox_sh->has_residual()) {
+            descriptor.uniform_ready = uploadEnvironment(descriptor, params);
+            descriptor.analytic_background = params.skybox_sh ||
+                                             (params.haze.w > 0.0f && (!params.map_path || params.map_path->empty()));
+            if (descriptor.analytic_background) {
+                if (params.skybox_sh && params.skybox_sh->has_residual()) {
                     const bool tex_ok = uploadSkyboxEquirectTexture(*params.skybox_sh);
                     rebindImageView(descriptor, tex_ok ? image_view : dummy_image_view);
-                    descriptor.skybox_ready = uploadSkyboxShUbo(descriptor, *params.skybox_sh);
                 } else {
-                    if (image != VK_NULL_HANDLE) {
-                        retireAndDestroyImage("switching to analytic skybox SH");
-                    }
+                    if (image != VK_NULL_HANDLE)
+                        retireAndDestroyImage("switching to analytic background");
                     skybox_tex_ready = false;
                     uploaded_skybox_tex_revision = 0;
                     uploaded_skybox_tex_hash = 0;
                     rebindImageView(descriptor, dummy_image_view);
-                    descriptor.skybox_ready = uploadSkyboxShUbo(descriptor, *params.skybox_sh);
                 }
                 loaded_path.clear();
                 load_failed_for_path = false;
-                loaded_from_skybox = descriptor.skybox_ready;
+                loaded_from_skybox = params.skybox_sh != nullptr;
                 return;
             }
-            descriptor.skybox_ready = false;
             skybox_tex_ready = false;
             if (!params.map_path || params.map_path->empty()) {
                 retireAndDestroyImage("empty environment path");
@@ -1231,10 +1236,7 @@ namespace lfs::vis {
                     __LINE__));
             }
             const bool is_skybox = params.skybox_sh != nullptr;
-            const bool source_ready =
-                is_skybox ? descriptor.skybox_ready
-                          : (descriptor.bound_view != VK_NULL_HANDLE && descriptor.bound_view != dummy_image_view);
-            if (!params.enabled || pipeline == VK_NULL_HANDLE || !source_ready ||
+            if (!params.enabled || pipeline == VK_NULL_HANDLE || !hasReadySource(descriptor) ||
                 screen_quad_buffer == VK_NULL_HANDLE) {
                 return;
             }
@@ -1279,10 +1281,10 @@ namespace lfs::vis {
             push.flags[0] = params.equirectangular_view ? 1.0f : 0.0f;
             push.flags[1] = is_skybox ? 1.0f : 0.0f;
             push.flags[2] = params.orthographic ? 1.0f : 0.0f;
-            push.flags[3] = (is_skybox && skybox_tex_ready && descriptor.bound_view == image_view &&
-                             image_view != VK_NULL_HANDLE)
-                                ? 1.0f
-                                : 0.0f;
+            // The fourth flag selects the residual texture for learned skies,
+            // or the solid clear for a mesh-only atmosphere.
+            const bool residual = skybox_tex_ready && descriptor.bound_view == image_view && image_view != VK_NULL_HANDLE;
+            push.flags[3] = (is_skybox ? residual : descriptor.analytic_background) ? 1.0f : 0.0f;
             push.rect_origin_size[0] = vp.x;
             push.rect_origin_size[1] = vp.y;
             push.rect_origin_size[2] = vp.width;

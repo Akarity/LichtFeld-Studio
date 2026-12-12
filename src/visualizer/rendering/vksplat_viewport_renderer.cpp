@@ -9550,7 +9550,9 @@ namespace lfs::vis {
                           output_slot == OutputSlot::Main;
         uniforms.haze_strength = request.viewport_haze.w;
         uniforms.haze_color = glm::packUnorm4x8(request.viewport_haze);
-        uniforms.haze_shape = glm::packUnorm4x8(request.haze_shape);
+        // Two 8-bit controls plus 16 bits for the 25–300% size slider.
+        uniforms.haze_shape = (glm::packUnorm4x8(request.haze_shape) & 0xffffu) |
+                              (glm::packUnorm2x16(glm::vec2(request.haze_shape.z, 0.0f)) << 16u);
         std::memcpy(uniforms.haze_profile, &request.haze_profile, sizeof(uniforms.haze_profile));
         if (peel)
             uniforms.aperture_pixels = uniforms.fy * request.viewport_aperture_radius;

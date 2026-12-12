@@ -6898,7 +6898,14 @@ namespace lfs::vis::gui {
                 params.environment.haze = haze;
                 params.environment.haze_profile = rendering.hazeProfile();
                 params.environment.haze_shape = rendering.hazeShape();
-                params.background_color = glm::mix(params.background_color, glm::vec3(haze), haze.w);
+                const auto& intrinsics = params.environment.intrinsics;
+                params.environment.haze_shape.w = 1.0f / std::max(1.0f, std::min(intrinsics.x, intrinsics.y));
+                params.environment.camera_position = params.mesh_camera_position;
+                params.environment.solid_color = params.background_color;
+                if (!params.environment.enabled) {
+                    params.environment.map_path.reset();
+                    params.environment.enabled = true;
+                }
             }
             if (settings.chromatic_aberration_enabled) {
                 params.chromatic_shift = settings.chromatic_shift * (settings.chromatic_reverse ? -0.01f : 0.01f);

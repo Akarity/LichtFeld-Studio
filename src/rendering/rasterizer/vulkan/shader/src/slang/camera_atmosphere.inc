@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 LichtFeld Studio Authors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-#ifdef LFS_MESH_ATMOSPHERE
+#ifdef LFS_GLSL_ATMOSPHERE
 #define float3 vec3
 #define float4 vec4
 #define frac fract
@@ -21,9 +21,15 @@ struct AtmosphereRay {
 
 // Soft cellular kernels. Jitter is limited to 0.22 cells, so no kernel with
 // radius < 0.78 can enter or leave the eight-corner stencil with nonzero weight.
-float cloudBank(float3 p, float3 wind, float turbulence) {
-    float3 detail = lfs_reveal_noise(p * 1.83 + wind * (0.38 * turbulence));
-    p += (detail - 0.5) * (0.22 + 0.46 * turbulence);
+float cloudBank(float3 p, float3 wind, float turbulence, float footprint) {
+    // Limit each octave to the bandwidth of a pixel. Fade toward the
+    // spatial mean before a cell becomes subpixel, without frame jitter.
+    const float meanBank = 0.30;
+    if (footprint >= 0.65) return meanBank;
+    float detailWeight = 1.0 - smoothstep(0.10, 0.40, footprint);
+    float3 detail = lfs_reveal_noise(p * 1.83 + wind * (0.38 * turbulence)) - 0.5;
+    detail *= detailWeight;
+    p += detail * (0.22 + 0.46 * turbulence);
     float3 cell = floor(p);
     float3 f = frac(p);
     float bank = 0.0;
@@ -34,14 +40,17 @@ float cloudBank(float3 p, float3 wind, float turbulence) {
         float falloff = max(0.0, 1.0 - 1.7 * dot(d, d));
         bank += falloff * falloff * (0.5 + jitter.y);
     }
-    float fine = lfs_reveal_noise(4.53 * p - 0.61 * wind).x;
-    return smoothstep(-0.10, 0.94, bank + 0.42 * (detail.z - 0.5) + turbulence * 0.34 * (fine - 0.5));
+    float fineWeight = turbulence * (1.0 - smoothstep(0.04, 0.16, footprint));
+    if (fineWeight > 0.0)
+        bank += fineWeight * 0.34 * (lfs_reveal_noise(4.53 * p - 0.61 * wind).x - 0.5);
+    float density = smoothstep(-0.10, 0.94, bank + 0.42 * detail.z);
+    return lerp(density, meanBank, smoothstep(0.15, 0.65, footprint));
 }
 
 // The four positive density controls form a cubic Bezier along the ray.
 // Store its analytic integral to keep the inner blend loop independent of
 // the number of noise evaluations. No frame jitter or history is required.
-AtmosphereRay atmosphereRay(float3 origin, float3 direction, float4 air, float4 profile, float3 shape) {
+AtmosphereRay atmosphereRay(float3 origin, float3 direction, float4 air, float4 profile, float4 shape) {
     AtmosphereRay column;
     column.air = air;
     column.invRange = profile.x;
@@ -51,15 +60,20 @@ AtmosphereRay atmosphereRay(float3 origin, float3 direction, float4 air, float4 
     if (shape.x <= 0.0) return column;
 
     float frequency = 3.2 / max(shape.z, 0.08);
+    float startRange = profile.y * abs(profile.x);
+    float cone = shape.w * frequency;
+    if ((startRange + 0.125) * cone >= 0.65) return column;
     float3 wind = float3(profile.z, 0.0, profile.w) * frequency;
     float3 base = ((origin + direction * profile.y) * abs(profile.x)) * frequency - wind;
     float3 stepRay = direction * frequency;
     float4 density;
     for (int i = 0; i < 4; ++i) {
-        float3 p = base + (0.125 + 0.25 * float(i)) * stepRay;
-        density[i] = cloudBank(p, wind, shape.y);
+        float fraction = 0.125 + 0.25 * float(i);
+        float3 p = base + fraction * stepRay;
+        density[i] = cloudBank(p, wind, shape.y, (startRange + fraction) * cone);
     }
     float variation = shape.x * (profile.x < 0.0 ? 1.0 : 0.82);
+    variation *= 1.0 - smoothstep(0.15, 0.65, (startRange + 0.125) * cone);
     float cover = dot(density, float4(0.22, 0.42, 0.26, 0.10));
     // Approximate soft lighting of the banks. This term belongs to the
     // column, so distant surfaces cannot pick up a second noisy silhouette.
@@ -80,11 +94,10 @@ float4 applyAtmosphere(float4 rgba, float distance, AtmosphereRay column) {
     // extinction, without overshooting the chosen tint or cutting off at a
     // particular distance. Both extinction and airlight increase smoothly.
     float weight = column.air.a * (1.0 - exp(-3.912023 * optical));
-    float light = 1.0 - column.shade / (1.0 + 0.08 * path);
-    return float4(lerp(rgba.rgb, column.air.rgb * (rgba.a * light), weight), rgba.a);
+    return float4(lerp(rgba.rgb, column.air.rgb * (rgba.a * (1.0 - column.shade)), weight), rgba.a);
 }
 
-#ifdef LFS_MESH_ATMOSPHERE
+#ifdef LFS_GLSL_ATMOSPHERE
 #undef float3
 #undef float4
 #undef frac
@@ -100,8 +113,10 @@ AtmosphereRay splatAtmosphere(Uniforms u, float2 pixel) {
         Camera camera = load_camera(u.world_view_transform, u.fx, u.fy, u.cx, u.cy,
                                     int(CameraModel::PINHOLE), u.dist_coeffs, u.camera_height, u.camera_width);
         WorldRay ray = pixel_to_world_ray(pixel + 0.5f, camera);
+        float4 shape = float4(atmosphereRGB(u.haze_shape).xy, float(u.haze_shape >> 16u) / 65535.0f,
+                              1.0f / max(min(u.fx, u.fy), 1.0f));
         column = atmosphereRay(ray.origin, ray.direction, float4(atmosphereRGB(u.haze_color), u.haze_strength),
-                               u.haze_profile, atmosphereRGB(u.haze_shape));
+                               u.haze_profile, shape);
         // Convert axial depth to optical distance, including the clear zone.
         float cosine = abs(dot(ray.direction, camera.world_view_transform[2].xyz));
         column.invRange /= max(cosine, 1.0e-6f);

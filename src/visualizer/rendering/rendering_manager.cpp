@@ -1014,6 +1014,10 @@ namespace lfs::vis {
                 return std::isfinite(value) ? std::clamp(value, lo, hi) : fallback;
             };
             settings_.haze_mode = std::clamp(settings_.haze_mode, 0, 1);
+            for (double* offset : {&settings_.haze_offset_x, &settings_.haze_offset_z}) {
+                if (!std::isfinite(*offset) || std::abs(*offset) > 1.0e6)
+                    *offset = 0.0;
+            }
             settings_.haze_strength = bounded(settings_.haze_strength, 0.0f, 100.0f, 100.0f);
             settings_.haze_visibility = bounded(settings_.haze_visibility, 0.01f, 100000.0f, 20.0f);
             settings_.haze_start = bounded(settings_.haze_start, 0.0f, 100000.0f, 0.0f);

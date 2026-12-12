@@ -318,6 +318,9 @@ namespace lfs::vis {
         float haze_turbulence = 45.0f;
         float haze_direction = 0.0f;
         float haze_speed = 0.0f;
+        // Wind displacement in units of atmosphere range, including a paused view.
+        double haze_offset_x = 0.0;
+        double haze_offset_z = 0.0;
         glm::vec3 haze_color{0.78f, 0.80f, 0.82f};
         bool chromatic_aberration_enabled = false;
         float chromatic_shift = default_chromatic_shift;

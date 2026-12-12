@@ -1675,7 +1675,9 @@ void VulkanGSRenderer::executeLegacyDepthWaves(
     // This one-frame heuristic selects only the faster of two wave-correct
     // raster paths. It never sizes storage or changes the wave budget.
     const bool use_batched_raster =
-        uniforms.stochastic_mode == 0u && !selection_outline && !use_gut_rasterization && !depth_capture_ &&
+        // The dense-tile batch shader has no per-splat depth input for atmosphere.
+        uniforms.haze_strength == 0.0f && uniforms.stochastic_mode == 0u &&
+        !selection_outline && !use_gut_rasterization && !depth_capture_ &&
         buffers.num_indices >= kMinLoadBalancedRasterInstances &&
         buffers.num_indices / num_tiles >= kMinLoadBalancedAverageTileInstances;
     const size_t batch_capacity = denseTileBatchCapacity(capacity, alloc_tiles);

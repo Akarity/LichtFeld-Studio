@@ -39,6 +39,8 @@ namespace lfs::vis {
         glm::vec4 haze{0.0f};
         glm::vec4 haze_profile{0.0f};
         glm::vec4 haze_shape{0.0f};
+        glm::vec3 camera_position{0.0f};
+        glm::vec3 solid_color{0.0f};
     };
 
     // Combines visualizer camera rotation, Y-axis environment rotation, and visualizer->data world basis.

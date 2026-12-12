@@ -135,6 +135,76 @@ lf.export_viewport_image({str(path)!r}, width=720, height=480, include_provenanc
             right = sample(.0001, 100)
             assert abs(left - right).max() <= 2
             assert np.mean(abs(sample(.0001, 170) - right)) > 2
+            # Adjacent UI stops used to collapse onto the same packed size.
+            assert np.mean(abs(sample(.0001, 30) - sample(.0001, 31))) > 1
+
+
+def test_fog_banks_cover_sky_and_filter_subpixel_detail(tmp_path):
+    import numpy as np
+    from PIL import Image
+    from test_api_camera_project_runtime import _editor
+
+    # A distant half-plane against empty space. At full extinction its
+    # silhouette must disappear into the same banks, including over HDRI.
+    model = tmp_path / "fog_edge.ply"
+    scale = math.log(.14)
+    _write_splats(model, [
+        (.14*x, .14*y, 4, 0, 0, 0, -1.45, -1.45, -1.45, 7, scale, scale, -6, 1, 0, 0, 0)
+        for x in range(-23, -2) for y in range(-14, 15)
+    ])
+    sky = _hdr(tmp_path / "fog_sky.hdr", [128, 128, 128, 128])
+    with isolated_app(tmp_path) as endpoint:
+        _tool(endpoint, "scene_load_ply", {"path": str(model)})
+        job = _tool(endpoint, "runtime_job_wait", {"job_id": "import.dataset", "timeout_ms": 60000})
+        assert job["success"], job
+        _editor(endpoint, """import lichtfeld as lf
+s = lf.get_render_settings()
+s.show_grid = False
+s.focal_length_mm = 35
+s.haze_enabled = True
+s.haze_mode = "fog"
+s.haze_color = (.8, .8, .8)
+s.haze_variation = 100
+s.haze_speed = 0
+lf.set_camera((0,0,0), (0,0,-1))
+""")
+
+        def sample(name, code):
+            path = tmp_path / f"{backend}-{name}.png"
+            _editor(endpoint, code + f"\nlf.export_viewport_image({str(path)!r}, "
+                    "width=720, height=480, include_provenance=False)")
+            with Image.open(path) as image:
+                return np.asarray(image.convert("RGB"), dtype=np.int16)
+
+        for backend in ("3dgs", "3dgut"):
+            fog = sample("solid", f"s.raster_backend={backend!r}; s.haze_scale=100; "
+                         "s.haze_start=0; s.haze_visibility=1")
+            assert fog[:, :240, 0].std() > 2
+            assert fog[:, 480:, 0].std() > 2
+            _settings(endpoint, environment_mode=1, environment_map_path=sky)
+            hdr = sample("hdr", "s.environment_rotation_degrees=90")
+            assert abs(fog - hdr).max() <= 2
+            _settings(endpoint, environment_mode=0)
+            # The entire bank is now smaller than a pixel. It must converge
+            # to homogeneous fog instead of producing moving speckles.
+            filtered = sample("thin", "s.haze_start=3; s.haze_visibility=.03; s.haze_scale=25")
+            uniform = sample("uniform", "s.haze_variation=0")
+            assert abs(filtered - uniform).max() <= 2
+            _editor(endpoint, "s.haze_variation=100")
+
+        # Mesh occlusion needs exact depth even before the DOF pass owns a
+        # background layer. Switching the lens on must affect the first export.
+        from test_mesh_split_depth_runtime import MESH
+        _editor(endpoint, MESH)
+        _editor(endpoint, "lf.set_node_visualizer_world_transform('QA_occlusion_mesh', "
+                "lf.compose_transform([0.,0.,-2.], [0.,0.,0.], [.28,.28,.28]), record_history=False)")
+        _settings(endpoint, environment_mode=1, environment_map_path=sky)
+        extinct = sample("mesh", "s.haze_start=0; s.haze_visibility=1; s.haze_scale=100")
+        assert abs(extinct - fog).max() <= 2
+        first = sample("lens", "s.haze_visibility=6; s.depth_of_field=True; s.focus_distance=3; "
+                       "s.aperture_fstop=1.4; s.chromatic_aberration_enabled=True; s.chromatic_shift=.65")
+        assert abs(first - sample("repeat", "pass")).max() <= 2
+        assert np.mean(abs(first - sample("clear", "s.haze_enabled=False"))) > 10
 
 
 def test_chromatic_aberration_preserves_focus_and_moves_only_red_and_blue(tmp_path):

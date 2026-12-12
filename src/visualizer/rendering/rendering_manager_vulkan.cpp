@@ -2664,8 +2664,12 @@ namespace lfs::vis {
                         // Ignore a suspended viewport, not slow frames.
                         if (dt <= 2.0f) {
                             const double angle = glm::radians(static_cast<double>(frame_settings.haze_direction));
-                            haze_drift_ += glm::dvec2(std::cos(angle), std::sin(angle)) *
-                                           (dt * frame_settings.haze_speed * 0.0015);
+                            const double travel = dt * frame_settings.haze_speed * 0.0015;
+                            // Include the displayed phase in session snapshots without
+                            // publishing an edit or invalidating the camera every frame.
+                            std::lock_guard lock(settings_mutex_);
+                            frame_settings.haze_offset_x = settings_.haze_offset_x += std::cos(angle) * travel;
+                            frame_settings.haze_offset_z = settings_.haze_offset_z += std::sin(angle) * travel;
                         }
                     }
                     haze_tick_ = now;
@@ -2677,9 +2681,13 @@ namespace lfs::vis {
             const float ceiling = fog ? 1.0f : 0.35f;
             viewport_haze_ = glm::vec4(frame_settings.haze_color, haze ? ceiling * frame_settings.haze_strength * 0.01f : 0.0f);
             haze_profile_ = glm::vec4((fog ? -1.0f : 1.0f) / frame_settings.haze_visibility,
-                                      frame_settings.haze_start, glm::vec2(haze_drift_));
-            haze_shape_ = glm::vec4(frame_settings.haze_variation * 0.01f, frame_settings.haze_turbulence * 0.01f,
-                                    frame_settings.haze_scale / 300.0f, 0.0f);
+                                      frame_settings.haze_start, static_cast<float>(frame_settings.haze_offset_x),
+                                      static_cast<float>(frame_settings.haze_offset_z));
+            // All passes must see the exact values encoded in splat push constants.
+            const glm::vec3 levels(255.0f, 255.0f, 65535.0f);
+            const glm::vec3 shape(frame_settings.haze_variation * 0.01f, frame_settings.haze_turbulence * 0.01f,
+                                  frame_settings.haze_scale / 300.0f);
+            haze_shape_ = glm::vec4(glm::round(shape * levels) / levels, 0.0f);
         }
         if (vksplat_viewport_renderer_) {
             vksplat_viewport_renderer_->invalidateStochasticHistory(frame_dirty);
@@ -4860,8 +4868,9 @@ namespace lfs::vis {
                 request.viewport_haze = viewport_haze_;
                 request.haze_profile = haze_profile_;
                 request.haze_shape = haze_shape_;
-                request.frame_view.background_color = glm::mix(request.frame_view.background_color,
-                                                               glm::vec3(viewport_haze_), viewport_haze_.w);
+                // Keep coverage so the environment pass can shade empty rays and
+                // partially covered pixels with the same atmosphere as geometry.
+                request.transparent_background = true;
             }
             if (aperture_eligible && context.viewport_capture) {
                 // Match normal still exports. Gaussian dilation is specified
@@ -5114,8 +5123,7 @@ namespace lfs::vis {
                         render_lock.reset();
                         note_lod_page_generation(render_result.lod_page_generation);
                         note_vksplat_render_progress(render_result);
-                        const bool transparent_viewer_compositing =
-                            environmentBackgroundUsesTransparentViewerCompositing(frame_settings, has_learned_skybox);
+                        const bool transparent_viewer_compositing = request.transparent_background;
                         lfs::rendering::FrameMetadata metadata{};
                         metadata.valid = true;
                         metadata.flip_y = render_result.flip_y;
@@ -5128,7 +5136,7 @@ namespace lfs::vis {
                             // the current camera and splat depth view.
                             const bool publish_mesh_frame =
                                 !frame_ctx.scene_state.meshes.empty() ||
-                                environmentBackgroundEnabled(frame_settings, has_learned_skybox) ||
+                                has_environment || transparent_viewer_compositing ||
                                 render_result.depth_image_view != VK_NULL_HANDLE;
                             if (publish_mesh_frame) {
                                 auto mesh_frame = populateMeshFrame(
@@ -5136,7 +5144,11 @@ namespace lfs::vis {
                                     learned_skybox);
                                 populate_split_mesh_panels(mesh_frame);
                                 if (render_result.depth_image_view != VK_NULL_HANDLE) {
-                                    mesh_frame.aperture_depth_ready = render_result.full_exact_depth &&
+                                    // A previous atmosphere-only frame can have exact depth
+                                    // for meshes without ever requesting a lens background.
+                                    // Do not mistake it for a failed DOF allocation on toggle.
+                                    mesh_frame.aperture_depth_ready = request.viewport_aperture_radius > 0.0f &&
+                                                                      render_result.full_exact_depth &&
                                                                       (!appearance_active || aperture_ppisp_active);
                                     mesh_frame.aperture_ppisp_active = aperture_ppisp_active;
                                     mesh_frame.aperture_raw_splats = render_result.aperture_background ? render_result.image_view : VK_NULL_HANDLE;
@@ -5194,8 +5206,8 @@ namespace lfs::vis {
                                 .frame_view = capture_frame_view,
                                 .background_color = frame_settings.background_color,
                                 .environment =
-                                    {.enabled = transparent_viewer_compositing,
-                                     .map_path = (transparent_viewer_compositing && !use_skybox_capture)
+                                    {.enabled = has_environment && transparent_viewer_compositing,
+                                     .map_path = (has_environment && transparent_viewer_compositing && !use_skybox_capture)
                                                      ? lfs::core::utf8_to_path(frame_settings.environment_map_path)
                                                      : std::filesystem::path{},
                                      .skybox_sh = use_skybox_capture ? learned_skybox : nullptr,

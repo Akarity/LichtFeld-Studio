@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 LichtFeld Studio Authors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-#define LFS_MESH_ATMOSPHERE
+#define LFS_GLSL_ATMOSPHERE
 #include "../../../../rendering/rasterizer/vulkan/shader/src/slang/camera_atmosphere.inc"
 
 layout(location = 0) in vec3 inWorldPos;
@@ -211,10 +211,8 @@ void main() {
     if (u_light.haze.w > 0.0) {
         vec3 delta = inWorldPos - u_light.camera_pos.xyz;
         float rangeToSurface = length(delta);
-        // Match the splat push constants even at the smallest bank size.
-        vec3 shape = roundEven(u_light.haze_shape.xyz * 255.0) / 255.0;
         AtmosphereRay column = atmosphereRay(u_light.camera_pos.xyz, delta / max(rangeToSurface, 1e-6),
-                                             u_light.haze, u_light.haze_profile, shape);
+                                             u_light.haze, u_light.haze_profile, u_light.haze_shape);
         color = applyAtmosphere(vec4(color, 1.0), rangeToSurface, column).rgb;
     }
     outColor = vec4(color, albedo.a);

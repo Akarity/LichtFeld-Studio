@@ -1,5 +1,7 @@
 #version 450
 #extension GL_GOOGLE_include_directive : require
+#define LFS_GLSL_ATMOSPHERE
+#include "../../../../rendering/rasterizer/vulkan/shader/src/slang/camera_atmosphere.inc"
 #define LFS_EQUIRECT_GLSL
 #include "../../../../rendering/rasterizer/vulkan/shader/src/slang/equirect_projection.inc"
 layout(location = 0) in vec2 TexCoord;
@@ -9,10 +11,15 @@ layout(set = 0, binding = 0) uniform sampler2D u_environment;
 layout(set = 0, binding = 1) uniform SkyboxShUniform {
     vec4 coeffs[16]; // xyz = RGB SH coeff k, w = unused
     ivec4 meta;      // x = degree (0..3)
+    vec4 profile;
+    vec4 shape;
+    vec4 camera_position;
+    vec4 solid_color;
+    vec4 camera_axes[3];
 } u_skybox;
 
 layout(push_constant) uniform EnvPush {
-    mat4 cam_to_world;       // upper-left mat3 = camera rotation; w col unused
+    mat4 cam_to_world;       // upper-left mat3 = camera rotation; last column = atmosphere tint and strength
     vec4 intrinsics;         // focal_x, focal_y, cx, cy (top-origin)
     vec4 viewport_exposure;  // viewport.xy, exposure, rotation_radians
     vec4 flags;              // x = is_equirectangular_view, y = is_skybox_sh, z = is_orthographic_view
@@ -108,6 +115,8 @@ void main() {
             color = eval_skybox_sh(world_dir);
         }
         color = max(color * exp2(push.viewport_exposure.z), vec3(0.0));
+    } else if (push.flags.w > 0.5) {
+        color = u_skybox.solid_color.rgb;
     } else {
         vec2 uv = environment_uv(world_dir);
         uv.x = fract(uv.x);
@@ -118,5 +127,11 @@ void main() {
         color = pow(color, vec3(1.0 / 2.2));
     }
     vec4 air = push.cam_to_world[3];
-    outColor = vec4(mix(color, air.rgb, air.a), 1.0);
+    if (air.a > 0.0) {
+        mat3 axes = mat3(u_skybox.camera_axes[0].xyz, u_skybox.camera_axes[1].xyz, u_skybox.camera_axes[2].xyz);
+        AtmosphereRay column = atmosphereRay(u_skybox.camera_position.xyz, normalize(axes * local_dir),
+                                             air, u_skybox.profile, u_skybox.shape);
+        color = mix(color, air.rgb * (1.0 - column.shade), air.a);
+    }
+    outColor = vec4(color, 1.0);
 }

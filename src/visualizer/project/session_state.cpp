@@ -647,6 +647,8 @@ namespace lfs::vis::project {
                 optional_field("haze_turbulence", &RenderSettings::haze_turbulence),
                 optional_field("haze_direction", &RenderSettings::haze_direction),
                 optional_field("haze_speed", &RenderSettings::haze_speed),
+                optional_field("haze_offset_x", &RenderSettings::haze_offset_x),
+                optional_field("haze_offset_z", &RenderSettings::haze_offset_z),
                 optional_vec3_field("haze_color", &RenderSettings::haze_color),
                 optional_field("chromatic_aberration_enabled", &RenderSettings::chromatic_aberration_enabled),
                 optional_field("chromatic_shift", &RenderSettings::chromatic_shift),
@@ -994,6 +996,8 @@ namespace lfs::vis::project {
         settings.haze_turbulence = defaults.haze_turbulence;
         settings.haze_direction = defaults.haze_direction;
         settings.haze_speed = defaults.haze_speed;
+        settings.haze_offset_x = defaults.haze_offset_x;
+        settings.haze_offset_z = defaults.haze_offset_z;
         settings.haze_color = defaults.haze_color;
         settings.chromatic_reverse = defaults.chromatic_reverse;
         settings.depth_of_field = defaults.depth_of_field;

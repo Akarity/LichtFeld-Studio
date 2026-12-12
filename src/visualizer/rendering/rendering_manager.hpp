@@ -1102,7 +1102,6 @@ namespace lfs::vis {
         glm::vec4 viewport_haze_{0.0f};
         glm::vec4 haze_profile_{0.0f};
         glm::vec4 haze_shape_{0.0f};
-        glm::dvec2 haze_drift_{0.0};
         std::chrono::steady_clock::time_point haze_tick_{};
         glm::mat3 last_navigation_rotation_{1.0f};
         glm::vec3 last_navigation_translation_{0.0f};
