@@ -443,7 +443,8 @@ namespace lfs::training {
         /// @return corrected image, or input if PPISP not enabled
         lfs::core::Tensor applyPPISPForViewport(const lfs::core::Tensor& rgb, int camera_uid,
                                                 const PPISPViewportOverrides& overrides = {},
-                                                bool use_controller = true) const;
+                                                bool use_controller = true,
+                                                const lfs::core::Tensor& controller_reference = {}) const;
 
         /// Check if PPISP is enabled, initialized, and ready for rendering
         bool hasPPISP() const {

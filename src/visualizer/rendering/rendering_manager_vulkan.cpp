@@ -2604,14 +2604,6 @@ namespace lfs::vis {
         }
 
         DirtyMask frame_dirty = dirty_mask_.exchange(0);
-        // Lens reconstruction requires the unblended color and matching depth of
-        // geometry contributors. Appearance-corrected splats and blended mesh
-        // fragments do not yet provide those inputs.
-        const bool aperture_blended_mesh = std::any_of(
-            scene_state.meshes.begin(), scene_state.meshes.end(), [](const auto& visible) {
-                return visible.mesh && std::any_of(visible.mesh->materials.begin(), visible.mesh->materials.end(),
-                                                   [](const auto& material) { return material.alpha_mode == core::AlphaMode::Blend; });
-            });
         const bool appearance_active = viewportAppearanceCorrectionActive(scene_manager, frame_settings);
         const bool aperture_available = context.on_screen && context.aperture_allowed &&
                                         context.vulkan_context && context.vulkan_context->canCopyActiveSceneColor() &&
@@ -2625,9 +2617,7 @@ namespace lfs::vis {
                                         frame_settings.scene_upscaler == "native" &&
                                         frame_settings.split_view_mode == SplitViewMode::Disabled &&
                                         frame_settings.transparency_mode == lfs::rendering::GaussianTransparencyMode::AlphaBlend &&
-                                        !has_point_cloud && !aperture_blended_mesh &&
-                                        (!has_visible_gaussian_model ||
-                                         !appearance_active) &&
+                                        !has_point_cloud &&
                                         (has_meshes || has_visible_gaussian_model);
         const bool aperture_eligible = aperture_available && frame_settings.depth_of_field &&
                                        frame_settings.aperture_radius > 0.0f;
@@ -5059,6 +5049,8 @@ namespace lfs::vis {
                         metadata.valid = true;
                         metadata.flip_y = render_result.flip_y;
 
+                        bool corrected_aperture_background = false;
+                        viewportInterop().setApertureBackground(nullptr, {}, 0);
                         const auto publish_mesh_frame_for_vksplat = [&]() {
                             // VkSplat returns before the shared mesh-frame setup below.
                             // Republish here so overlays and mesh/environment passes see
@@ -5073,7 +5065,9 @@ namespace lfs::vis {
                                     learned_skybox);
                                 populate_split_mesh_panels(mesh_frame);
                                 if (render_result.depth_image_view != VK_NULL_HANDLE) {
-                                    mesh_frame.aperture_depth_ready = render_result.full_exact_depth;
+                                    mesh_frame.aperture_depth_ready = render_result.full_exact_depth &&
+                                                                      (!appearance_active || corrected_aperture_background);
+                                    mesh_frame.aperture_background_corrected = corrected_aperture_background;
                                     mesh_frame.aperture_background = render_result.aperture_background;
                                     mesh_frame.aperture_background_depth = render_result.aperture_background_depth;
                                     mesh_frame.aperture_splat_size = render_result.size;
@@ -5162,6 +5156,20 @@ namespace lfs::vis {
                                     ++vulkan_viewport_image_generation_;
                                     if (vulkan_viewport_image_generation_ == 0) {
                                         ++vulkan_viewport_image_generation_;
+                                    }
+                                    if (render_result.aperture_background != VK_NULL_HANDLE) {
+                                        corrected_aperture_background = true;
+                                        auto background = vksplat_viewport_renderer_->readOutputImageRgba(
+                                            *context.vulkan_context, VksplatViewportRenderer::OutputSlot::ApertureBackground);
+                                        if (background && *background && (*background)->is_valid()) {
+                                            auto corrected = applyViewportAppearanceCorrection(
+                                                *background, scene_manager, frame_settings, frame_ctx.current_camera_id,
+                                                (*image).get());
+                                            if (corrected && corrected->is_valid() && corrected->device() == lfs::core::Device::CUDA) {
+                                                viewportInterop().setApertureBackground(
+                                                    corrected, (render_result.size + 1) / 2, vulkan_viewport_image_generation_);
+                                            }
+                                        }
                                     }
                                     vulkan_external_viewport_image_ = VK_NULL_HANDLE;
                                     vulkan_external_viewport_image_view_ = VK_NULL_HANDLE;

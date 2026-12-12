@@ -14176,7 +14176,8 @@ namespace lfs::training {
 
     lfs::core::Tensor Trainer::applyPPISPForViewport(const lfs::core::Tensor& rgb, const int camera_uid,
                                                      const PPISPViewportOverrides& overrides,
-                                                     const bool use_controller) const {
+                                                     const bool use_controller,
+                                                     const lfs::core::Tensor& controller_reference) const {
         const auto params = getParams();
         if (!ppisp_ || !params.optimization.ppisp_active() || rgb.shape().rank() != 3) {
             return rgb;
@@ -14205,7 +14206,10 @@ namespace lfs::training {
             const int controller_idx =
                 (camera_idx >= 0 && camera_idx < ppisp_controller_pool_->num_cameras()) ? camera_idx : 0;
             std::lock_guard<std::mutex> controller_lock(ppisp_controller_pool_->predict_mutex());
-            const auto controller_params = ppisp_controller_pool_->predict(controller_idx, rgb_chw.unsqueeze(0), 1.0f);
+            const auto reference_chw = !controller_reference.is_valid()       ? rgb_chw
+                                       : controller_reference.shape()[0] == 3 ? controller_reference
+                                                                              : controller_reference.permute({2, 0, 1}).contiguous();
+            const auto controller_params = ppisp_controller_pool_->predict(controller_idx, reference_chw.unsqueeze(0), 1.0f);
             result = overrides.isIdentity()
                          ? ppisp_->apply_with_controller_params(rgb_chw, controller_params, controller_idx)
                          : ppisp_->apply_with_controller_params_and_overrides(rgb_chw, controller_params, controller_idx,

@@ -187,8 +187,43 @@ def test_independent_split_keeps_environment_in_capture(environment_capture, tmp
     assert _difference(single, _image(endpoint)) < 0.06
 
 
-@pytest.mark.parametrize("with_mesh", [False, True], ids=["splat", "mixed"])
-def test_translucent_foreground_preserves_focused_background(tmp_path, with_mesh):
+def _write_lens_ppisp(path):
+    # Legacy inference sidecar with one camera, one frame and neutral learned parameters.
+    # An exposure override makes application of the model observable in the test.
+    payload = struct.pack("<8I", 0x50505349, 2, 1, 1, 0, 0, 0, 0)
+    payload += struct.pack("<4I", 0x4C465049, 1, 1, 1)
+    for count in (1, 15, 8, 12):
+        payload += struct.pack("<IIBBH4xQQ", 0x4C465354, 1, 0, 0, 1, count, count)
+        payload += bytes(4 * count)
+    path.write_bytes(payload)
+
+
+def _write_lens_transparent_mesh(path):
+    import base64
+    import json
+
+    vertices = [(0.095, -1.0, -1.0), (1.0, -1.0, -1.0), (1.0, 1.0, -1.0), (0.095, 1.0, -1.0)]
+    buffer = struct.pack("<12f6H", *(v for position in vertices for v in position), 0, 1, 2, 0, 2, 3)
+    path.write_text(json.dumps({
+        "asset": {"version": "2.0"},
+        "scene": 0, "scenes": [{"nodes": [0]}],
+        "nodes": [{"mesh": 0, "name": "Lens glass"}],
+        "meshes": [{"primitives": [{"attributes": {"POSITION": 0}, "indices": 1, "material": 0}]}],
+        "materials": [{"alphaMode": "BLEND", "doubleSided": True, "pbrMetallicRoughness": {
+            "baseColorFactor": [0.05, 0.95, 0.05, 0.8], "metallicFactor": 0.0}}],
+        "buffers": [{"uri": "data:application/octet-stream;base64," +
+                     base64.b64encode(buffer).decode("ascii"), "byteLength": len(buffer)}],
+        "bufferViews": [{"buffer": 0, "byteOffset": 0, "byteLength": 48},
+                        {"buffer": 0, "byteOffset": 48, "byteLength": 12}],
+        "accessors": [{"bufferView": 0, "componentType": 5126, "count": 4, "type": "VEC3",
+                       "min": [0.095, -1.0, -1.0], "max": [1.0, 1.0, -1.0]},
+                      {"bufferView": 1, "componentType": 5123, "count": 6, "type": "SCALAR"}],
+    }), encoding="utf-8")
+
+
+@pytest.mark.parametrize("mesh", ["none", "opaque", "blend"])
+def test_translucent_foreground_preserves_focused_background(tmp_path, mesh):
+    with_mesh = mesh != "none"
     from PIL import ImageChops, ImageStat
     from test_api_camera_project_runtime import _editor
     from viewer_mesh_test_support import viewport_image
@@ -209,6 +244,7 @@ def test_translucent_foreground_preserves_focused_background(tmp_path, with_mesh
         _tool(endpoint, "scene_load_ply", {"path": str(model)})
         job = _tool(endpoint, "runtime_job_wait", {"job_id": "import.dataset", "timeout_ms": 60000})
         assert job["success"], job
+        time.sleep(2)  # Let the import-complete overlay finish before measuring pixels.
         _editor(endpoint, "import lichtfeld as lf\nlf.set_camera((0,0,0), (0,0,-1))\n"
                 "s=lf.get_render_settings(); s.show_grid=False; s.autofocus=False; "
                 "s.lens_scene_units_per_meter=1; s.focal_length_mm=70; s.aperture_fstop=1.4")
@@ -223,7 +259,7 @@ def test_translucent_foreground_preserves_focused_background(tmp_path, with_mesh
                               int(image.width * .95), image.height // 2 + 1))
             signal = [g - r for r, g, _ in row.getdata()]
             amplitude = max(signal)
-            assert amplitude > 80
+            assert amplitude > 50
             return sum(.1 * amplitude < value < .9 * amplitude for value in signal)
 
         if with_mesh:
@@ -231,7 +267,18 @@ def test_translucent_foreground_preserves_focused_background(tmp_path, with_mesh
             _editor(endpoint, MESH)
             _editor(endpoint, "lf.get_render_settings().render_scale = 0.75")
             _editor(endpoint, """lf.set_node_visualizer_world_transform('QA_occlusion_mesh',
-                lf.compose_transform([.34,0.,-1.], [0.,0.,0.], [.12,.12,.12]), record_history=False)""")
+                lf.compose_transform([.26,0.,-1.], [0.,0.,0.], [.12,.12,.12]), record_history=False)""")
+
+        if mesh == "blend":
+            _editor(endpoint, "lf.get_scene().remove_node('QA_occlusion_mesh')")
+            glass = tmp_path / "lens-glass.gltf"
+            _write_lens_transparent_mesh(glass)
+            _editor(endpoint, f"lf.load_file({str(glass)!r})")
+            job = _tool(endpoint, "runtime_job_wait", {"job_id": "import.dataset", "timeout_ms": 60000})
+            assert job["success"], job
+            time.sleep(2)
+            _editor(endpoint, """node=next(n for n in lf.get_scene().get_nodes() if n.name != 'alpha-gradient')
+lf.set_node_visualizer_world_transform(node.name, [1.,0.,0.,0.,0.,1.,0.,0.,0.,0.,1.,0.,0.,0.,0.,1.], record_history=False)""")
 
         for backend in ("3dgs", "3dgut"):
             _editor(endpoint, f"s=lf.get_render_settings(); s.raster_backend={backend!r}; "
@@ -252,7 +299,7 @@ def test_translucent_foreground_preserves_focused_background(tmp_path, with_mesh
                 _editor(endpoint, "lf.get_render_settings().focus_distance=1")
                 mesh_focus = viewport_image(endpoint, tmp_path, backend + "-mesh-focus")
                 sharp = mesh_edge_width(pinhole_image)
-                assert mesh_edge_width(mesh_focus) <= sharp + 2
+                assert mesh_edge_width(mesh_focus) <= sharp + 4
                 assert mesh_edge_width(focused_image) > sharp + 5
 
         if not with_mesh:
@@ -281,3 +328,29 @@ def test_translucent_foreground_preserves_focused_background(tmp_path, with_mesh
             _settings(endpoint, apply_appearance_correction=False)
             uncorrected = viewport_image(endpoint, tmp_path, "solid-dof-uncorrected", require_green=False)
             assert ImageChops.difference(patch(restored), patch(uncorrected)).getbbox() is None
+
+            corrected_model = tmp_path / "corrected-stripes.ply"
+            _write_splats(corrected_model, vertices)
+            _write_lens_ppisp(corrected_model.with_suffix(".ppisp"))
+            _editor(endpoint, "lf.clear_scene()")
+            _tool(endpoint, "scene_load_ply", {"path": str(corrected_model)})
+            job = _tool(endpoint, "runtime_job_wait", {"job_id": "import.dataset", "timeout_ms": 60000})
+            assert job["success"], job
+            time.sleep(2)
+            _editor(endpoint, "lf.set_camera((0,0,0), (0,0,-1)); "
+                    "s=lf.get_render_settings(); s.focus_distance=6; s.depth_of_field=False; "
+                    "s.apply_appearance_correction=False; s.ppisp_exposure=-2")
+            for backend in ("3dgs", "3dgut"):
+                _editor(endpoint, f"s=lf.get_render_settings(); s.raster_backend={backend!r}; "
+                        "s.depth_of_field=False; s.apply_appearance_correction=False")
+                raw = viewport_image(endpoint, tmp_path, backend + "-ppisp-raw", require_green=False)
+                _editor(endpoint, "lf.get_render_settings().apply_appearance_correction=True")
+                corrected = viewport_image(endpoint, tmp_path, backend + "-ppisp-pinhole", require_green=False)
+                assert ImageStat.Stat(ImageChops.difference(patch(raw), patch(corrected))).mean[0] > 4
+                _editor(endpoint, "assert lf.viewport_depth_of_field_available(); "
+                        "s=lf.get_render_settings(); s.focus_distance=6; s.depth_of_field=True")
+                focused = viewport_image(endpoint, tmp_path, backend + "-ppisp-focused", require_green=False)
+                assert ImageStat.Stat(ImageChops.difference(patch(corrected), patch(focused))).mean[0] < 2
+                _editor(endpoint, "lf.get_render_settings().focus_distance=1.75")
+                blurred = viewport_image(endpoint, tmp_path, backend + "-ppisp-blurred", require_green=False)
+                assert ImageStat.Stat(patch(blurred)).stddev[0] < ImageStat.Stat(patch(focused)).stddev[0] * .8

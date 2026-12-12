@@ -115,13 +115,17 @@ void main() {
     float d1 = defocused(abs(ray.back_circle));
     float revealed = pc.splat_size.x > 0 && ray.front_circle < 0.0 ? ray.front.a * d0 : 0.0;
     vec4 back = ray.back + ray.revealed * revealed;
-    vec4 sharp = ray.front * (1.0 - d0) + back * (1.0 - d1);
+    float dm = defocused(abs(ray.mesh_circle));
+    vec4 sharp = ray.mesh * (1.0 - dm) + ray.front * (1.0 - d0) + back * (1.0 - d1);
     float visible = 1.0 - alpha;
     float restore = min(visible, sharp.a);
     vec3 color = near_color.rgb + base * (visible - restore) + sharp.rgb * (restore / max(sharp.a, 1e-6));
     float r0 = abs(ray.front_circle), r1 = abs(ray.back_circle);
     float radius = mix(r1, r0, ray.front.a);
     float local = 1.0 - smoothstep(1.0, band_radius(0) * 1.5, radius);
+    // The local kernel reads the already-composited image, so prefer the
+    // separated contributions as blended geometry becomes visible.
+    local *= 1.0 - smoothstep(0.0, 0.1, ray.mesh.a);
     if (local > 0.0) {
         vec3 surface = radius < 0.125 ? scene_color(pixel) : small_circle_color(pixel, radius);
         float own = (ray.front_circle < 0.0 ? ray.front.a * d0 : 0.0)

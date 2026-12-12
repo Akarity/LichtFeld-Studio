@@ -295,6 +295,7 @@ namespace lfs::vis {
             int gather_pass = 0;
             int compare_mesh_depth = 0;
             int has_environment = 0;
+            int has_blended_mesh = 0;
         };
         struct AperturePush {
             glm::ivec2 origin;
@@ -311,6 +312,7 @@ namespace lfs::vis {
         std::chrono::steady_clock::time_point focus_time{};
         ApertureImage aperture_source;
         ApertureImage aperture_environment;
+        std::array<ApertureImage, 2> aperture_mesh;
         bool aperture_environment_ready = false;
         ApertureImage aperture_preview;
         ApertureImage aperture_layers;
@@ -2293,7 +2295,7 @@ namespace lfs::vis {
                 vkDestroyDescriptorPool(device, std::exchange(aperture_pool, VK_NULL_HANDLE), nullptr);
             }
             focus_index = -1;
-            for (auto* image : {&aperture_source, &aperture_environment, &aperture_preview, &aperture_layers, &aperture_gather, &focus_history[0], &focus_history[1]}) {
+            for (auto* image : {&aperture_source, &aperture_environment, &aperture_mesh[0], &aperture_mesh[1], &aperture_preview, &aperture_layers, &aperture_gather, &focus_history[0], &focus_history[1]}) {
                 if (image->view != VK_NULL_HANDLE)
                     vkDestroyImageView(device, image->view, nullptr);
                 if (image->image != VK_NULL_HANDLE)
@@ -2323,14 +2325,21 @@ namespace lfs::vis {
             view.viewType = VK_IMAGE_VIEW_TYPE_2D;
             view.format = format;
             view.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
-            if (vkCreateImageView(device, &view, nullptr, &image.view) != VK_SUCCESS)
+            if (vkCreateImageView(device, &view, nullptr, &image.view) != VK_SUCCESS) {
+                vmaDestroyImage(allocator, image.image, image.allocation);
+                image = {};
                 return false;
+            }
             VkDescriptorSetAllocateInfo sets{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
             sets.descriptorPool = aperture_pool;
             sets.descriptorSetCount = 1;
             sets.pSetLayouts = &scene_descriptor_layout;
-            if (vkAllocateDescriptorSets(device, &sets, &image.set) != VK_SUCCESS)
+            if (vkAllocateDescriptorSets(device, &sets, &image.set) != VK_SUCCESS) {
+                vkDestroyImageView(device, image.view, nullptr);
+                vmaDestroyImage(allocator, image.image, image.allocation);
+                image = {};
                 return false;
+            }
             const VkSampler sampler = format == VK_FORMAT_R32G32B32A32_SFLOAT ? shape_overlay_depth_sampler : scene_sampler;
             const VkDescriptorImageInfo binding{sampler, image.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
             VkWriteDescriptorSet write{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
@@ -2342,14 +2351,22 @@ namespace lfs::vis {
             return true;
         }
 
-        bool prepareAperture(const VkExtent2D extent) {
+        bool prepareApertureMesh(const VkExtent2D extent) {
+            for (auto& image : aperture_mesh) {
+                if (!image.set && !createApertureImage(image, kApertureFormat, extent, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT))
+                    return false;
+            }
+            return true;
+        }
+
+        bool prepareAperture(const VkExtent2D extent, const bool need_blended_mesh = false) {
             using viewport_shaders::kAperturePrefilterFragSpv;
             using viewport_shaders::kAperturePresentFragSpv;
             using viewport_shaders::kAperturePreviewFragSpv;
             using viewport_shaders::kScreenQuadVertSpv;
             if (extent.width == aperture_extent.width && extent.height == aperture_extent.height &&
                 aperture_depth_sets.size() == frame_resources.size())
-                return true;
+                return !need_blended_mesh || prepareApertureMesh(extent);
             if (context->retiredFrameSubmitSerial() < aperture_last_use)
                 return false;
             destroyApertureImages();
@@ -2373,7 +2390,7 @@ namespace lfs::vis {
                     return false;
             }
             if (aperture_depth_layout == VK_NULL_HANDLE) {
-                std::array<VkDescriptorSetLayoutBinding, 5> bindings{};
+                std::array<VkDescriptorSetLayoutBinding, 7> bindings{};
                 for (uint32_t i = 0; i < bindings.size(); ++i) {
                     bindings[i].binding = i;
                     bindings[i].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
@@ -2407,8 +2424,8 @@ namespace lfs::vis {
                     return false;
             }
             const auto layer_extent = apertureLayerExtent(extent);
-            const auto num_sets = static_cast<std::uint32_t>(7 + frame_resources.size());
-            const VkDescriptorPoolSize size{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, num_sets + 4u * static_cast<uint32_t>(frame_resources.size())};
+            const auto num_sets = static_cast<std::uint32_t>(9 + frame_resources.size());
+            const VkDescriptorPoolSize size{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, num_sets + 6u * static_cast<uint32_t>(frame_resources.size())};
             VkDescriptorPoolCreateInfo pool{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
             pool.maxSets = num_sets;
             pool.poolSizeCount = 1;
@@ -2435,21 +2452,28 @@ namespace lfs::vis {
                 return false;
             }
             aperture_extent = extent;
-            return true;
+            return !need_blended_mesh || prepareApertureMesh(extent);
         }
 
         void recordAperture(const FramebufferRect& rect, const VulkanViewportPassParams& params) {
             const auto& frame = *params.aperture_frame;
             const VkRect2D region{{rect.x, rect.y}, {rect.width, rect.height}};
+            const bool blended_mesh = std::any_of(params.mesh_items.begin(), params.mesh_items.end(), [](const auto& item) {
+                return item.mesh && std::any_of(item.mesh->materials.begin(), item.mesh->materials.end(), [](const auto& material) {
+                           return material.alpha_mode == core::AlphaMode::Blend;
+                       });
+            });
             const float near_plane = params.depth_blit.near_plane;
             const float far_plane = params.depth_blit.far_plane;
             if (rect.width == 0 || rect.height == 0 || frame.swapchain_image == VK_NULL_HANDLE ||
                 !(near_plane > 0.0f && far_plane > near_plane && std::isfinite(far_plane)) ||
                 !(params.aperture_focus_distance > 0.0f && std::isfinite(params.aperture_focus_distance)) ||
                 (params.mesh_items.empty() && !depth_blit_pass.hasDepth(params.frame_slot)) ||
-                !prepareAperture(frame.extent))
+                (blended_mesh && !mesh_pass.supportsLensTransparency()) ||
+                !prepareAperture(frame.extent, blended_mesh))
                 return;
-            if (params.environment.enabled && params.aperture_background && !aperture_environment_ready)
+            if ((params.aperture_background_corrected && !params.aperture_background) ||
+                (params.environment.enabled && params.aperture_background && !aperture_environment_ready))
                 return;
             const auto cmd = frame.command_buffer;
             auto& target = aperture_preview;
@@ -2461,20 +2485,62 @@ namespace lfs::vis {
                              VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_READ_BIT);
             aperture_source.layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
             context->transitionActiveSceneDepth(frame, true);
+            if (blended_mesh) {
+                std::array<VkRenderingAttachmentInfo, 2> color{};
+                for (std::size_t i = 0; i < color.size(); ++i) {
+                    auto& image = aperture_mesh[i];
+                    const bool first = image.layout == VK_IMAGE_LAYOUT_UNDEFINED;
+                    cmdImageBarrier2(cmd, image.image, VK_IMAGE_ASPECT_COLOR_BIT,
+                                     image.layout, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                                     first ? VK_PIPELINE_STAGE_2_NONE : VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+                                     first ? VK_ACCESS_2_NONE : VK_ACCESS_2_SHADER_READ_BIT,
+                                     VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
+                    color[i].sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
+                    color[i].imageView = image.view;
+                    color[i].imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+                    color[i].loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+                    color[i].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+                }
+                VkRenderingAttachmentInfo depth{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
+                depth.imageView = frame.depth_stencil_image_view;
+                depth.imageLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL;
+                depth.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+                depth.storeOp = VK_ATTACHMENT_STORE_OP_NONE;
+
+                VkRenderingInfo rendering{VK_STRUCTURE_TYPE_RENDERING_INFO};
+                rendering.renderArea = region;
+                rendering.layerCount = 1;
+                rendering.colorAttachmentCount = static_cast<uint32_t>(color.size());
+                rendering.pColorAttachments = color.data();
+                rendering.pDepthAttachment = &depth;
+                rendering.pStencilAttachment = (context->depthStencilAspectMask() & VK_IMAGE_ASPECT_STENCIL_BIT) ? &depth : nullptr;
+                vkCmdBeginRendering(cmd, &rendering);
+                recordMeshPass(cmd, rect, params, true);
+                vkCmdEndRendering(cmd);
+                for (auto& image : aperture_mesh) {
+                    cmdImageBarrier2(cmd, image.image, VK_IMAGE_ASPECT_COLOR_BIT,
+                                     VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                                     VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+                                     VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_READ_BIT);
+                    image.layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+                }
+            }
             const auto depth_set = aperture_depth_sets[params.frame_slot];
             const bool layered = params.aperture_depth_ready && params.aperture_background &&
                                  params.aperture_background_depth &&
                                  !params.depth_blit.flip_y;
             const auto splat_depth = depth_blit_pass.depthView(params.frame_slot);
             const bool compare_mesh_depth = layered && !params.mesh_items.empty() && splat_depth;
-            const std::array<VkDescriptorImageInfo, 5> bindings{{
+            const std::array<VkDescriptorImageInfo, 7> bindings{{
                 {shape_overlay_depth_sampler, frame.sampled_depth_view, VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL},
                 {scene_sampler, layered ? params.aperture_background : aperture_source.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
                 {shape_overlay_depth_sampler, layered ? params.aperture_background_depth : aperture_source.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
                 {shape_overlay_depth_sampler, compare_mesh_depth ? splat_depth : aperture_source.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
                 {scene_sampler, aperture_environment_ready ? aperture_environment.view : aperture_source.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
+                {scene_sampler, blended_mesh ? aperture_mesh[0].view : aperture_source.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
+                {scene_sampler, blended_mesh ? aperture_mesh[1].view : aperture_source.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
             }};
-            std::array<VkWriteDescriptorSet, 5> writes{};
+            std::array<VkWriteDescriptorSet, 7> writes{};
             for (uint32_t i = 0; i < writes.size(); ++i) {
                 writes[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
                 writes[i].dstSet = depth_set;
@@ -2501,7 +2567,8 @@ namespace lfs::vis {
                 layered ? params.aperture_splat_size : glm::ivec2(0),
                 0,
                 static_cast<int>(compare_mesh_depth),
-                static_cast<int>(aperture_environment_ready)};
+                static_cast<int>(aperture_environment_ready),
+                static_cast<int>(blended_mesh)};
             VkDescriptorSet sets[] = {aperture_source.set, depth_set, aperture_source.set, aperture_source.set};
             bindQuad(cmd);
             const auto draw_filter = [&](ApertureImage& output, const VkExtent2D extent,
@@ -2978,7 +3045,7 @@ namespace lfs::vis {
         }
 
         void recordMeshPass(VkCommandBuffer command_buffer, const FramebufferRect& rect,
-                            const VulkanViewportPassParams& params) {
+                            const VulkanViewportPassParams& params, const bool lens_transparency_only = false) {
             if (params.mesh_items.empty()) {
                 return;
             }
@@ -3001,6 +3068,7 @@ namespace lfs::vis {
                 .panels = params.mesh_panels,
                 .frame_slot = params.frame_slot,
                 .draw_group_count = std::max<std::size_t>(1, params.mesh_panels.size()),
+                .lens_transparency_only = lens_transparency_only,
             };
             if (split_mesh_panels_active) {
                 const int rect_min_x = rect.x;

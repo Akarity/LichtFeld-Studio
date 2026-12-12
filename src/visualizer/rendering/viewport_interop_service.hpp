@@ -121,6 +121,8 @@ namespace lfs::vis {
                                        std::uint64_t generation,
                                        VkSemaphore completion_semaphore = VK_NULL_HANDLE,
                                        std::uint64_t completion_value = 0);
+        void setApertureBackground(std::shared_ptr<const lfs::core::Tensor> image,
+                                   glm::ivec2 size, std::uint64_t generation);
         void setExternalSceneImage(VkImage image,
                                    VkImageView image_view,
                                    VkImageLayout layout,
@@ -178,6 +180,7 @@ namespace lfs::vis {
         enum class ChannelId : std::uint8_t {
             Scene,
             SplitRight,
+            ApertureBackground,
             DepthBlit,
         };
 

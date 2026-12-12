@@ -176,7 +176,7 @@ void main() {
         back = max(back, vec3(0.0));
         if (pc.splat_render_profile == 0u)
             back = lfsDisplayTone(back, pc.color_tonemapping, pc.color_exposure);
-        imageStore(out_image, pixel, vec4(clamp(back, vec3(0.0), vec3(1.0)) * (transparent ? back_coverage : 1.0), coverage));
+        imageStore(out_image, pixel, vec4(clamp(back, vec3(0.0), vec3(1.0)), coverage));
         return;
     }
     float depth = pixel_depth[idx];

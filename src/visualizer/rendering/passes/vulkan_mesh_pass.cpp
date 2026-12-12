@@ -34,6 +34,7 @@
 #include "viewport/mesh.frag.spv.h"
 #include "viewport/mesh.geom.spv.h"
 #include "viewport/mesh.vert.spv.h"
+#include "viewport/mesh_lens.frag.spv.h"
 #include "viewport/mesh_shadow.frag.spv.h"
 #include "viewport/mesh_shadow.vert.spv.h"
 #include "viewport/mesh_wireframe.frag.spv.h"
@@ -142,6 +143,8 @@ namespace lfs::vis {
         VkPipeline pipeline_cull = VK_NULL_HANDLE;    // backface culling (default)
         VkPipeline pipeline_no_cull = VK_NULL_HANDLE; // double-sided / culling off
         VkPipeline pipeline_cull_blend = VK_NULL_HANDLE;
+        VkPipeline pipeline_cull_lens = VK_NULL_HANDLE;
+        VkPipeline pipeline_no_cull_lens = VK_NULL_HANDLE;
         VkPipeline pipeline_no_cull_blend = VK_NULL_HANDLE;
 
         VkPipelineLayout shadow_pipeline_layout = VK_NULL_HANDLE;
@@ -571,6 +574,8 @@ namespace lfs::vis {
             for (VkPipeline* p : {&pipeline_cull,
                                   &pipeline_no_cull,
                                   &pipeline_cull_blend,
+                                  &pipeline_cull_lens,
+                                  &pipeline_no_cull_lens,
                                   &pipeline_no_cull_blend,
                                   &shadow_pipeline,
                                   &wireframe_pipeline,
@@ -1570,7 +1575,7 @@ namespace lfs::vis {
             // viewport. That preserves normal CCW winding for back-face culling.
             const auto build = [&](VkCullModeFlags cull,
                                    const bool alpha_blend,
-                                   VkPipeline& out) -> bool {
+                                   VkPipeline& out, const bool lens = false) -> bool {
                 depth.depthWriteEnable = alpha_blend ? VK_FALSE : VK_TRUE;
                 blend_attachment.blendEnable = alpha_blend ? VK_TRUE : VK_FALSE;
                 blend_attachment.srcColorBlendFactor = VK_BLEND_FACTOR_SRC_ALPHA;
@@ -1586,9 +1591,19 @@ namespace lfs::vis {
                 raster.frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE;
                 raster.lineWidth = 1.0f;
 
+                auto rendering = rendering_info;
+                auto color_blend = blend;
+                const std::array lens_formats{VK_FORMAT_R16G16B16A16_SFLOAT, VK_FORMAT_R16G16B16A16_SFLOAT};
+                const std::array lens_blends{blend_attachment, blend_attachment};
+                if (lens) {
+                    rendering.colorAttachmentCount = static_cast<uint32_t>(lens_formats.size());
+                    rendering.pColorAttachmentFormats = lens_formats.data();
+                    color_blend.attachmentCount = static_cast<uint32_t>(lens_blends.size());
+                    color_blend.pAttachments = lens_blends.data();
+                }
                 VkGraphicsPipelineCreateInfo pipeline_info{};
                 pipeline_info.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
-                pipeline_info.pNext = &rendering_info;
+                pipeline_info.pNext = &rendering;
                 pipeline_info.stageCount = stage_count;
                 pipeline_info.pStages = stages.data();
                 pipeline_info.pVertexInputState = &vertex_input;
@@ -1597,7 +1612,7 @@ namespace lfs::vis {
                 pipeline_info.pRasterizationState = &raster;
                 pipeline_info.pMultisampleState = &multisample;
                 pipeline_info.pDepthStencilState = &depth;
-                pipeline_info.pColorBlendState = &blend;
+                pipeline_info.pColorBlendState = &color_blend;
                 pipeline_info.pDynamicState = &dynamic;
                 pipeline_info.layout = pipeline_layout;
                 const VkResult result = vkCreateGraphicsPipelines(device,
@@ -1625,6 +1640,25 @@ namespace lfs::vis {
                             build(VK_CULL_MODE_NONE, false, pipeline_no_cull) &&
                             build(VK_CULL_MODE_BACK_BIT, true, pipeline_cull_blend) &&
                             build(VK_CULL_MODE_NONE, true, pipeline_no_cull_blend);
+            if (ok) {
+                VkFormatProperties format{};
+                vkGetPhysicalDeviceFormatProperties(context->physicalDevice(), VK_FORMAT_R16G16B16A16_SFLOAT, &format);
+                if (format.optimalTilingFeatures & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BLEND_BIT) {
+                    const auto lens_frag = createShaderModule(device, kMeshLensFragSpv, "Mesh lens");
+                    if (lens_frag) {
+                        stages[stage_count - 1].module = lens_frag;
+                        const bool lens_ok = build(VK_CULL_MODE_BACK_BIT, true, pipeline_cull_lens, true) &&
+                                             build(VK_CULL_MODE_NONE, true, pipeline_no_cull_lens, true);
+                        vkDestroyShaderModule(device, lens_frag, nullptr);
+                        if (!lens_ok) {
+                            if (pipeline_cull_lens)
+                                vkDestroyPipeline(device, std::exchange(pipeline_cull_lens, VK_NULL_HANDLE), nullptr);
+                            if (pipeline_no_cull_lens)
+                                vkDestroyPipeline(device, std::exchange(pipeline_no_cull_lens, VK_NULL_HANDLE), nullptr);
+                        }
+                    }
+                }
+            }
             vkDestroyShaderModule(device, vert, nullptr);
             if (geom)
                 vkDestroyShaderModule(device, geom, nullptr);
@@ -3123,15 +3157,17 @@ namespace lfs::vis {
                         __FILE__,
                         __LINE__));
                 }
-                if (!writeLightUbo(draw,
-                                   params,
-                                   item,
-                                   shadow_active ? shadow->cached_light_vp : glm::mat4(1.0f),
-                                   shadow_active)) {
-                    LOG_ERROR("VulkanMeshPass: failed to prepare light state for draw {}", draw_index);
-                    continue;
+                if (!params.lens_transparency_only) {
+                    if (!writeLightUbo(draw,
+                                       params,
+                                       item,
+                                       shadow_active ? shadow->cached_light_vp : glm::mat4(1.0f),
+                                       shadow_active)) {
+                        LOG_ERROR("VulkanMeshPass: failed to prepare light state for draw {}", draw_index);
+                        continue;
+                    }
+                    bindShadowMap(draw, shadow_active ? shadow->target : shadow_dummy);
                 }
-                bindShadowMap(draw, shadow_active ? shadow->target : shadow_dummy);
 
                 vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline_layout,
                                         0, 1, &draw.descriptor, 0, nullptr);
@@ -3156,7 +3192,8 @@ namespace lfs::vis {
                         continue;
                     const std::size_t mat_idx = std::min(sm.material_index, gpu.materials.size() - 1);
                     const auto& mat = gpu.materials[mat_idx];
-                    if (mat.descriptor == VK_NULL_HANDLE) {
+                    if (mat.descriptor == VK_NULL_HANDLE ||
+                        (params.lens_transparency_only && mat.alpha_mode != lfs::core::AlphaMode::Blend)) {
                         continue;
                     }
                     const VkPipeline main_pipeline = mat.alpha_mode == lfs::core::AlphaMode::Blend
@@ -3164,10 +3201,6 @@ namespace lfs::vis {
                                                                                   : pipeline_no_cull_blend)
                                                          : (item.backface_culling ? pipeline_cull
                                                                                   : pipeline_no_cull);
-                    if (bound_pipeline != main_pipeline) {
-                        vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, main_pipeline);
-                        bound_pipeline = main_pipeline;
-                    }
                     if (mat.alpha_mode == lfs::core::AlphaMode::Blend) {
                         const glm::vec3 local_center = (gpu.aabb_min + gpu.aabb_max) * 0.5f;
                         const glm::vec3 world_center = glm::vec3(item.model * glm::vec4(local_center, 1.0f));
@@ -3182,13 +3215,17 @@ namespace lfs::vis {
                         });
                         continue;
                     }
+                    if (bound_pipeline != main_pipeline) {
+                        vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, main_pipeline);
+                        bound_pipeline = main_pipeline;
+                    }
                     vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline_layout,
                                             1, 1, &mat.descriptor, 0, nullptr);
                     vkCmdDrawIndexed(cb, sm.index_count, 1, sm.start_index, 0, 0);
                 }
 
                 // Wireframe overlay drawn on top of the shaded mesh.
-                if (item.wireframe_overlay && !params.depth_view && wireframe_pipeline != VK_NULL_HANDLE) {
+                if (!params.lens_transparency_only && item.wireframe_overlay && !params.depth_view && wireframe_pipeline != VK_NULL_HANDLE) {
                     vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, wireframe_pipeline);
                     const float line_width = context->hasWideLines()
                                                  ? std::clamp(item.wireframe_width,
@@ -3233,19 +3270,21 @@ namespace lfs::vis {
                                            shadow->target.image != VK_NULL_HANDLE &&
                                            shadow->target.resolution == item.shadow_map_resolution &&
                                            shadow->cached_light_vp_valid;
-                if (!writeLightUbo(draw,
-                                   params,
-                                   item,
-                                   shadow_active ? shadow->cached_light_vp : glm::mat4(1.0f),
-                                   shadow_active)) {
-                    LOG_ERROR("VulkanMeshPass: failed to prepare transparent light state for draw {}",
-                              transparent.draw_index);
-                    continue;
+                if (!params.lens_transparency_only) {
+                    if (!writeLightUbo(draw,
+                                       params,
+                                       item,
+                                       shadow_active ? shadow->cached_light_vp : glm::mat4(1.0f),
+                                       shadow_active)) {
+                        LOG_ERROR("VulkanMeshPass: failed to prepare transparent light state for draw {}",
+                                  transparent.draw_index);
+                        continue;
+                    }
+                    bindShadowMap(draw, shadow_active ? shadow->target : shadow_dummy);
                 }
-                bindShadowMap(draw, shadow_active ? shadow->target : shadow_dummy);
-                const VkPipeline main_pipeline = item.backface_culling
-                                                     ? pipeline_cull_blend
-                                                     : pipeline_no_cull_blend;
+                const VkPipeline main_pipeline = params.lens_transparency_only
+                                                     ? (item.backface_culling ? pipeline_cull_lens : pipeline_no_cull_lens)
+                                                     : (item.backface_culling ? pipeline_cull_blend : pipeline_no_cull_blend);
                 vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, main_pipeline);
                 vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline_layout,
                                         0, 1, &draw.descriptor, 0, nullptr);
@@ -3263,7 +3302,7 @@ namespace lfs::vis {
                 vkCmdBindIndexBuffer(cb, gpu.index_buffer, 0, VK_INDEX_TYPE_UINT32);
                 vkCmdDrawIndexed(cb, sm.index_count, 1, sm.start_index, 0, 0);
             }
-            if (collision_pipeline_ready && !params.depth_view) {
+            if (!params.lens_transparency_only && collision_pipeline_ready && !params.depth_view) {
                 for (const auto& item : params.items) {
                     const auto found = collision_cache.find(item.collision.get());
                     const auto resource = found == collision_cache.end() ? nullptr : found->second.lock();
@@ -3317,6 +3356,10 @@ namespace lfs::vis {
         if (!impl_)
             return;
         impl_->prepare(params);
+    }
+
+    bool VulkanMeshPass::supportsLensTransparency() const {
+        return impl_ && impl_->pipeline_cull_lens && impl_->pipeline_no_cull_lens;
     }
 
     void VulkanMeshPass::discardImport(uint64_t mesh_id) {

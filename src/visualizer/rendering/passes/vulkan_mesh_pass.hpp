@@ -81,6 +81,7 @@ namespace lfs::vis {
         std::size_t frame_slot = 0;
         std::size_t draw_group = 0;
         std::size_t draw_group_count = 1;
+        bool lens_transparency_only = false;
     };
 
     class LFS_VIS_API VulkanMeshPass {
@@ -111,6 +112,7 @@ namespace lfs::vis {
                     VkRect2D viewport_rect,
                     const VulkanMeshPassParams& params);
 
+        [[nodiscard]] bool supportsLensTransparency() const;
         void discardImport(uint64_t mesh_id);
         void shutdown();
 

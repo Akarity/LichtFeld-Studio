@@ -6755,10 +6755,11 @@ namespace lfs::vis::gui {
             // Late bind: interop-owned scene / depth-blit / split-view fields. Must
             // run after params.split_view is populated (split stitching is gated on
             // params.split_view.enabled).
-            rendering_manager->bindViewportInteropParams(params, frame_slot, export_locked);
+            params.aperture_background_corrected = mesh_frame.aperture_background_corrected;
             params.aperture_background = mesh_frame.aperture_background;
             params.aperture_background_depth = mesh_frame.aperture_background_depth;
             params.aperture_splat_size = mesh_frame.aperture_splat_size;
+            rendering_manager->bindViewportInteropParams(params, frame_slot, export_locked);
             params.aperture_depth_ready = mesh_frame.aperture_depth_ready &&
                                           aperture_depth_view == params.depth_blit.external_image_view &&
                                           aperture_depth_generation == params.depth_blit.external_image_generation;

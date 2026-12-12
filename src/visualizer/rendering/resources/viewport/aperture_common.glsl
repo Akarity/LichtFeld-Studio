@@ -24,6 +24,7 @@ layout(push_constant) uniform AperturePreviewPush {
     int gather_pass;
     int compare_mesh_depth;
     int has_environment;
+    int has_blended_mesh;
 } pc;
 
 #ifndef AUTOFOCUS_PASS
@@ -55,6 +56,8 @@ float band_weight(float radius, int band) {
 }
 
 layout(set = 1, binding = 4) uniform sampler2D lensEnvironment;
+layout(set = 1, binding = 5) uniform sampler2D blendedMeshColor;
+layout(set = 1, binding = 6) uniform sampler2D blendedMeshDepth;
 
 vec3 scene_color(ivec2 pixel) {
     return texelFetch(sceneTexture, pixel, 0).rgb;
@@ -95,6 +98,8 @@ float circle(ivec2 pixel, float focus) {
 }
 // Two visible color contributions, each premultiplied by its own coverage.
 struct LensSample {
+    vec4 mesh;
+    float mesh_circle;
     vec4 front;
     vec4 back;
     vec4 revealed;
@@ -104,7 +109,19 @@ struct LensSample {
 LensSample lens_sample(ivec2 pixel, float focus) {
     vec3 color = scene_color(pixel);
     LensSample s;
-    s.front = vec4(color, 1.0);
+    s.mesh = vec4(0.0);
+    s.mesh_circle = 0.0;
+    if (pc.has_blended_mesh != 0) {
+        ivec2 q = pc.origin + pixel;
+        s.mesh = texelFetch(blendedMeshColor, q, 0);
+        if (s.mesh.a > 0.0) {
+            float reciprocal_depth = texelFetch(blendedMeshDepth, q, 0).r / s.mesh.a;
+            s.mesh_circle = circle_at_depth(reciprocal_depth, focus);
+        }
+    }
+    float mesh_transmission = 1.0 - s.mesh.a;
+    color = clamp(color - s.mesh.rgb, vec3(0), vec3(mesh_transmission));
+    s.front = vec4(color, mesh_transmission);
     s.back = vec4(0.0);
     s.revealed = vec4(0.0);
     // The mesh pass depth-tests against the original splat surface. Use its
@@ -127,25 +144,35 @@ LensSample lens_sample(ivec2 pixel, float focus) {
     // Each lens texel was evaluated at the even splat pixel in its 2x2 block.
     vec2 grid = clamp((sample_pos - 0.5) * 0.5, vec2(0), vec2((pc.splat_size - 1) / 2));
     vec2 uv = (grid + 0.5) / vec2(textureSize(backgroundColor, 0));
-    vec4 layer = textureLod(backgroundColor, uv, 0.0);
+    vec2 color_uv = uv;
+    vec4 layer = textureLod(backgroundColor, color_uv, 0.0);
     // Gather the same four samples and weights as the color sampler, even
     // on devices where R32F images only support nearest filtering.
     vec2 t = fract(grid);
     vec4 weights = vec4((1.0-t.x)*t.y, t.x*t.y, t.x*(1.0-t.y), (1.0-t.x)*(1.0-t.y));
-    uv.y /= 3.0;
+    uv = (grid + 0.5) / vec2(textureSize(backgroundDepth, 0));
     float back_inv = dot(textureGather(backgroundDepth, uv, 0), weights);
     float front_mass = dot(textureGather(backgroundDepth, uv + vec2(0.0, 1.0 / 3.0), 0), weights);
+    vec4 through = clamp(textureGather(backgroundDepth, uv + vec2(0.0, 2.0 / 3.0), 0), 0.0, 1.0);
+    float transmission = dot(through, weights);
     if (pc.has_environment != 0) {
-        float transmission = dot(textureGather(backgroundDepth, uv + vec2(0.0, 2.0 / 3.0), 0), weights);
-        layer.rgb += transmission * texelFetch(lensEnvironment, pixel, 0).rgb;
+        vec4 covered = weights * (1.0 - through);
+        vec3 behind = vec3(dot(textureGather(backgroundColor, color_uv, 0), covered),
+                           dot(textureGather(backgroundColor, color_uv, 1), covered),
+                           dot(textureGather(backgroundColor, color_uv, 2), covered));
+        layer.rgb = behind + transmission * texelFetch(lensEnvironment, pixel, 0).rgb;
     }
-    float a = layer.a;
-    s.front_circle = circle_at_depth(a > 0.0 ? front_mass / a : 0.0, focus);
+    s.front_circle = circle_at_depth(layer.a > 0.0 ? front_mass / layer.a : 0.0, focus);
+    float a = layer.a * mesh_transmission;
     s.back_circle = circle_at_depth(back_inv, focus);
-    vec3 front = clamp(color - (1.0 - a) * layer.rgb, vec3(0.0), vec3(a));
+    vec3 front = clamp(color - (mesh_transmission - a) * layer.rgb, vec3(0.0), vec3(a));
     s.front = vec4(front, a);
-    s.back = vec4(color - front, 1.0 - a);
-    s.revealed = vec4(layer.rgb, 1.0);
+    s.back = vec4(color - front, mesh_transmission - a);
+    // An opaque front can hide a surface that never contributed to the
+    // rasterizer. Fill unsupported disocclusions from nearby lens samples
+    // instead of treating the clear color behind an opaque surface as observed.
+    float support = pc.has_environment != 0 ? 1.0 : 1.0 - transmission * layer.a;
+    s.revealed = vec4(layer.rgb, 1.0) * support;
     return s;
 }
 float donor_weight(float c, bool fill, bool near_field, int band) {

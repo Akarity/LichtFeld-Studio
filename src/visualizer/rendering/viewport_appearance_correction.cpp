@@ -69,7 +69,8 @@ namespace lfs::vis {
             const PPISPOverrides& overrides,
             const lfs::training::PPISPRegion& region = {},
             const lfs::core::Tensor& controller_params = {},
-            const bool training_viewport = false) {
+            const bool training_viewport = false,
+            const lfs::core::Tensor& controller_reference = {}) {
             const bool was_hwc = rgb.ndim() == 3 &&
                                  (training_viewport ? rgb.shape()[0] != 3 : rgb.shape()[2] == 3);
             const auto input = was_hwc ? rgb.permute({2, 0, 1}).contiguous() : rgb;
@@ -81,9 +82,13 @@ namespace lfs::vis {
             if (pool != nullptr) {
                 const int controller_idx =
                     (camera_idx >= 0 && camera_idx < pool->num_cameras()) ? camera_idx : 0;
+                const auto controller_input = controller_reference.is_valid()
+                                                  ? (was_hwc ? controller_reference.permute({2, 0, 1}).contiguous()
+                                                             : controller_reference)
+                                                  : input;
                 const auto params = controller_params.is_valid()
                                         ? controller_params
-                                        : pool->predict(controller_idx, input.unsqueeze(0), 1.0f);
+                                        : pool->predict(controller_idx, controller_input.unsqueeze(0), 1.0f);
                 result = overrides.isIdentity()
                              ? ppisp.apply_with_controller_params(input, params, controller_idx, region)
                              : ppisp.apply_with_controller_params_and_overrides(
@@ -120,7 +125,8 @@ namespace lfs::vis {
             SceneManager& scene_mgr,
             const int camera_uid,
             const PPISPOverrides& overrides,
-            const bool use_controller) {
+            const bool use_controller,
+            const lfs::core::Tensor& controller_reference) {
             auto* ppisp = scene_mgr.getAppearancePPISP();
             if (!ppisp) {
                 return rgb;
@@ -133,8 +139,9 @@ namespace lfs::vis {
                 std::unique_lock<std::mutex> controller_lock;
                 if (pool) {
                     controller_lock = std::unique_lock(pool->predict_mutex());
-                    const bool hwc = rgb.shape()[0] != 3;
-                    pool->allocate_buffers(rgb.shape()[hwc ? 0 : 1], rgb.shape()[hwc ? 1 : 2]);
+                    const auto& reference = controller_reference.is_valid() ? controller_reference : rgb;
+                    const bool hwc = reference.shape()[0] != 3;
+                    pool->allocate_buffers(reference.shape()[hwc ? 0 : 1], reference.shape()[hwc ? 1 : 2]);
                 }
                 PPISPOverrides training_overrides;
                 training_overrides.exposure_offset = overrides.exposure_offset;
@@ -143,9 +150,9 @@ namespace lfs::vis {
                 training_overrides.wb_temperature = overrides.wb_temperature;
                 training_overrides.wb_tint = overrides.wb_tint;
                 training_overrides.gamma_multiplier = overrides.gamma_multiplier;
-                return applyPpispAppearance(*ppisp, pool, rgb, camera_uid, training_overrides, {}, {}, true);
+                return applyPpispAppearance(*ppisp, pool, rgb, camera_uid, training_overrides, {}, {}, true, controller_reference);
             }
-            return applyPpispAppearance(*ppisp, pool, rgb, camera_uid, overrides);
+            return applyPpispAppearance(*ppisp, pool, rgb, camera_uid, overrides, {}, {}, false, controller_reference);
         }
     } // namespace
 
@@ -166,7 +173,8 @@ namespace lfs::vis {
         std::shared_ptr<lfs::core::Tensor> image,
         SceneManager* const scene_manager,
         const RenderSettings& settings,
-        const int camera_uid) {
+        const int camera_uid,
+        const lfs::core::Tensor* controller_reference) {
         if (!image || !viewportAppearanceCorrectionActive(scene_manager, settings)) {
             return image;
         }
@@ -185,6 +193,15 @@ namespace lfs::vis {
                 rgb_input = image->slice(2, 0, 3).contiguous();
                 alpha_concat_dim = 2;
             }
+        }
+
+        lfs::core::Tensor reference_rgb;
+        if (controller_reference && controller_reference->is_valid()) {
+            reference_rgb = *controller_reference;
+            if (isImageWithAlpha(reference_rgb)) {
+                reference_rgb = reference_rgb.slice(reference_rgb.shape()[0] == 4 ? 0 : 2, 0, 3).contiguous();
+            }
+            reference_rgb = preparePpispInput(std::move(reference_rgb));
         }
 
         const auto restore_alpha = [&](lfs::core::Tensor corrected_rgb) {
@@ -222,7 +239,7 @@ namespace lfs::vis {
             try {
                 auto ppisp_input = preparePpispInput(rgb_input);
                 auto corrected = trainer->applyPPISPForViewport(
-                    ppisp_input, camera_uid, trainer_overrides, use_controller);
+                    ppisp_input, camera_uid, trainer_overrides, use_controller, reference_rgb);
                 corrected = restore_alpha(std::move(corrected));
                 return std::make_shared<lfs::core::Tensor>(std::move(corrected));
             } catch (const std::exception& e) {
@@ -241,7 +258,7 @@ namespace lfs::vis {
         lfs::core::Tensor corrected;
         try {
             auto ppisp_input = preparePpispInput(rgb_input);
-            corrected = applyStandaloneAppearance(ppisp_input, *scene_manager, camera_uid, overrides, use_controller);
+            corrected = applyStandaloneAppearance(ppisp_input, *scene_manager, camera_uid, overrides, use_controller, reference_rgb);
         } catch (const std::exception& e) {
             LOG_WARN("Standalone viewport PPISP correction failed: {}", e.what());
             return image;

@@ -130,6 +130,7 @@ namespace lfs::vis {
         const VulkanContext::Frame* aperture_frame = nullptr;
         bool aperture_enabled = false;
         bool aperture_depth_ready = false;
+        bool aperture_background_corrected = false;
         VkImageView aperture_background = VK_NULL_HANDLE;
         VkImageView aperture_background_depth = VK_NULL_HANDLE;
         glm::ivec2 aperture_splat_size{0};

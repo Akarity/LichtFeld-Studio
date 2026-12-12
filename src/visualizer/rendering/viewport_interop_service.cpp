@@ -71,6 +71,7 @@ namespace lfs::vis {
     struct ViewportInteropService::ChannelStorage {
         Channel scene;
         Channel split_right;
+        Channel aperture_background;
         Channel depth_blit;
     };
 
@@ -94,13 +95,14 @@ namespace lfs::vis {
                 .publishes_published = false,
                 .log_timer_perf = true,
             };
+        case ChannelId::ApertureBackground:
         case ChannelId::SplitRight:
             return ChannelPolicy{
-                .id = ChannelId::SplitRight,
+                .id = id,
                 .vk_format = VK_FORMAT_R8G8B8A8_UNORM,
                 .cuda_format = lfs::rendering::CudaVulkanImageFormat::Rgba8Unorm,
-                .debug_name_prefix = "split_right",
-                .failure_log_prefix = "Required Vulkan/CUDA split-view interop failed",
+                .debug_name_prefix = id == ChannelId::SplitRight ? "split_right" : "aperture_background",
+                .failure_log_prefix = "Required Vulkan/CUDA auxiliary color interop failed",
                 .external_handle_early_out = false,
                 .publishes_published = true,
                 .log_timer_perf = false,
@@ -125,6 +127,7 @@ namespace lfs::vis {
           interop_pool_(std::make_unique<InteropPoolStorage>()) {
         channels_->scene.policy = policyFor(ChannelId::Scene);
         channels_->split_right.policy = policyFor(ChannelId::SplitRight);
+        channels_->aperture_background.policy = policyFor(ChannelId::ApertureBackground);
         channels_->depth_blit.policy = policyFor(ChannelId::DepthBlit);
     }
 
@@ -289,6 +292,16 @@ namespace lfs::vis {
         channel.source_generation = generation;
         channel.source_size = size;
         channel.flip_y = flip_y;
+    }
+
+    void ViewportInteropService::setApertureBackground(std::shared_ptr<const lfs::core::Tensor> image,
+                                                       const glm::ivec2 size, const std::uint64_t generation) {
+        auto& channel = channels_->aperture_background;
+        channel.source_image = std::move(image);
+        channel.source_size = size;
+        channel.source_generation = generation;
+        if (!channel.source_image)
+            clearPublished(channel);
     }
 
     void ViewportInteropService::setExternalSceneImage(const VkImage image,
@@ -675,6 +688,10 @@ namespace lfs::vis {
                     LOG_INFO("Vulkan/CUDA viewport interop target initialized for frame slot {}: valid {}x{} alloc {}x{}",
                              frame_slot, valid_size.x, valid_size.y, alloc_size.x, alloc_size.y);
                     break;
+                case ChannelId::ApertureBackground:
+                    LOG_INFO("Vulkan/CUDA lens background interop initialized for slot {}: valid {}x{} alloc {}x{}",
+                             frame_slot, valid_size.x, valid_size.y, alloc_size.x, alloc_size.y);
+                    break;
                 case ChannelId::SplitRight:
                     LOG_INFO("Vulkan/CUDA split-view right-panel interop initialized for slot {}: valid {}x{} alloc {}x{}",
                              frame_slot, valid_size.x, valid_size.y, alloc_size.x, alloc_size.y);
@@ -767,6 +784,7 @@ namespace lfs::vis {
         pending_uploads_.clear();
         prepareChannel(context, channels_->scene, resize_deferring);
         prepareChannel(context, channels_->split_right, resize_deferring);
+        prepareChannel(context, channels_->aperture_background, resize_deferring);
         prepareChannel(context, channels_->depth_blit, resize_deferring);
 
         // Submit one coalesced pre-frame transition to GENERAL for every unit
@@ -1056,6 +1074,11 @@ namespace lfs::vis {
                 resize_deferring;
         }
 
+        if (params.aperture_background_corrected) {
+            const auto& corrected = channels_->aperture_background;
+            params.aperture_background = corrected.published_image_view;
+        }
+
         const auto& depth = channels_->depth_blit;
         if (depth.published_image_view != VK_NULL_HANDLE) {
             params.depth_blit.external_image_view = depth.published_image_view;
@@ -1117,6 +1140,7 @@ namespace lfs::vis {
         }
         resetChannel(channels_->scene);
         resetChannel(channels_->split_right);
+        resetChannel(channels_->aperture_background);
         resetChannel(channels_->depth_blit);
         if (teardown_context_ && interop_pool_) {
             drainInteropPool(*teardown_context_, /*force=*/true);
@@ -1135,6 +1159,7 @@ namespace lfs::vis {
         upload_stream_.reset();
         channels_->scene.source_image.reset();
         channels_->split_right.source_image.reset();
+        channels_->aperture_background.source_image.reset();
         channels_->depth_blit.source_image.reset();
         external_scene_image_ = VK_NULL_HANDLE;
         external_scene_image_view_ = VK_NULL_HANDLE;

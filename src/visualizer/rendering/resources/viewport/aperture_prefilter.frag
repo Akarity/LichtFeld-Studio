@@ -43,7 +43,8 @@ void main() {
             float footprint = overlap == 0 ? 1.0 : wx * wy;
             float w0 = donor_weight(sample_data.front_circle, fill, near_field, band);
             float w1 = donor_weight(sample_data.back_circle, fill, near_field, band);
-            vec4 value = sample_data.front * w0 + sample_data.back * w1;
+            float wm = donor_weight(sample_data.mesh_circle, fill, near_field, band);
+            vec4 value = sample_data.mesh * wm + sample_data.front * w0 + sample_data.back * w1;
             if (pc.splat_size.x > 0 && (fill ? near_field : !near_field)) {
                 float uncovered = sample_data.front.a * defocused(-min(0.0, sample_data.front_circle));
                 value += sample_data.revealed * (uncovered * w1);
