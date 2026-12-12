@@ -7,7 +7,11 @@
 #include "point_cloud_vulkan_renderer.hpp"
 #include "rendering/rasterizer/vulkan/src/display_color.h"
 
+#include "lfs/kernels/ppisp_response.inc"
 #include "lod_page_dequant_cuda.hpp"
+#define LFS_APERTURE_LAYOUT_ONLY
+#include "rendering/rasterizer/vulkan/shader/src/slang/aperture_layer.inc"
+#undef LFS_APERTURE_LAYOUT_ONLY
 
 #include "core/assert.hpp"
 #include "core/cuda/memory_arena.hpp"
@@ -1857,6 +1861,19 @@ namespace lfs::vis {
             return {};
         }
 
+        void populateDisplayUniforms(VulkanGSRendererUniforms& uniforms,
+                                     const lfs::rendering::ViewportRenderRequest& request) {
+            uniforms.color_exposure = std::isfinite(request.color_exposure) ? std::clamp(request.color_exposure, 0.1f, 8.0f) : 1.0f;
+            uniforms.color_tonemapping = static_cast<std::uint32_t>(std::clamp(request.color_tonemapping, 0, 6));
+            uniforms.splat_render_profile = request.splat_render_profile == 1 ? 1u : 0u;
+            uniforms.haze_strength = request.viewport_haze.w;
+            uniforms.haze_color = glm::packUnorm4x8(request.viewport_haze);
+            // Two 8-bit controls plus 16 bits for the 25–300% size slider.
+            uniforms.haze_shape = (glm::packUnorm4x8(request.haze_shape) & 0xffffu) |
+                                  (glm::packUnorm2x16(glm::vec2(request.haze_shape.z, 0.0f)) << 16u);
+            std::memcpy(uniforms.haze_profile, &request.haze_profile, sizeof(uniforms.haze_profile));
+        }
+
         void populateVksplatCameraUniforms(
             VulkanGSRendererUniforms& uniforms,
             const lfs::rendering::FrameView& frame_view,
@@ -2001,8 +2018,12 @@ namespace lfs::vis {
             glm::vec4 normal_intrinsics{};  // fx, fy, cx, cy in full camera pixels
             glm::uvec4 normal_camera{};     // full extent, subregion origin
             glm::uvec4 normal_projection{}; // packed model in x
+            float haze_strength = 0.0f;
+            std::uint32_t haze_color = 0;
+            std::uint32_t air_offset = 0;
+            std::uint32_t response_offset = 0;
         };
-        static_assert(sizeof(ComposePushConstants) == 112);
+        static_assert(sizeof(ComposePushConstants) == 128);
 
     } // namespace
 
@@ -6268,7 +6289,7 @@ namespace lfs::vis {
                                    compose_->shader_module,
                                    "vksplat.compose.shader");
 
-        std::array<VkDescriptorSetLayoutBinding, 4> bindings{};
+        std::array<VkDescriptorSetLayoutBinding, 6> bindings{};
         bindings[0].binding = 0;
         bindings[0].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
         bindings[0].descriptorCount = 1;
@@ -6285,6 +6306,10 @@ namespace lfs::vis {
         bindings[3].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
         bindings[3].descriptorCount = 1;
         bindings[3].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+        bindings[4] = bindings[0];
+        bindings[4].binding = 4;
+        bindings[5] = bindings[0];
+        bindings[5].binding = 5;
         VkDescriptorSetLayoutCreateInfo layout_info{};
         layout_info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
         layout_info.flags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR;
@@ -6366,7 +6391,10 @@ namespace lfs::vis {
         const float depth_max,
         const lfs::rendering::DepthVisualizationMode depth_visualization_mode,
         const bool normal_view,
-        const _VulkanBuffer* color_override) {
+        const _VulkanBuffer* color_override,
+        const bool macro_chain,
+        const _VulkanBuffer* response,
+        const std::uint32_t response_offset) {
         if (auto ok = ensureComposePipeline(context); !ok) {
             return lfs::Status::failure(lfs::make_error(lfs::ErrorInit{
                 .code = lfs::ErrorCode::FailedPrecondition,
@@ -6550,7 +6578,7 @@ namespace lfs::vis {
         VkDescriptorImageInfo depth_image_info{};
         depth_image_info.imageView = output.depth_image.view;
         depth_image_info.imageLayout = VK_IMAGE_LAYOUT_GENERAL;
-        std::array<VkWriteDescriptorSet, 4> writes{};
+        std::array<VkWriteDescriptorSet, 6> writes{};
         writes[0].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
         writes[0].dstBinding = 0;
         writes[0].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
@@ -6572,7 +6600,20 @@ namespace lfs::vis {
         writes[3].descriptorCount = 1;
         writes[3].pImageInfo = &depth_image_info;
 
-        std::array<VkBufferMemoryBarrier2, 2> pixel_barriers{};
+        const bool behind = output_slot == OutputSlot::ApertureBackground;
+        const bool atmosphere = uniforms.haze_strength > 0.0f;
+        const auto& air = atmosphere && !behind ? buffers_.n_contributors.deviceBuffer : color_buffer;
+        const VkDescriptorBufferInfo air_info{air.buffer, air.offset, air.size};
+        const auto response_info = response ? VkDescriptorBufferInfo{response->buffer, response->offset, response->size}
+                                            : pixel_info;
+        writes[4] = writes[0];
+        writes[4].dstBinding = 4;
+        writes[4].pBufferInfo = &air_info;
+        writes[5] = writes[0];
+        writes[5].dstBinding = 5;
+        writes[5].pBufferInfo = &response_info;
+
+        std::array<VkBufferMemoryBarrier2, 3> pixel_barriers{};
         pixel_barriers[0].sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2;
         pixel_barriers[0].srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
         pixel_barriers[0].srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
@@ -6589,7 +6630,11 @@ namespace lfs::vis {
         pixel_barriers[1].size = buffers_.pixel_depth.deviceBuffer.size;
         VkDependencyInfo pixel_dep{};
         pixel_dep.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
-        pixel_dep.bufferMemoryBarrierCount = static_cast<std::uint32_t>(pixel_barriers.size());
+        pixel_barriers[2] = pixel_barriers[0];
+        pixel_barriers[2].buffer = air.buffer;
+        pixel_barriers[2].offset = air.offset;
+        pixel_barriers[2].size = air.size;
+        pixel_dep.bufferMemoryBarrierCount = atmosphere && !behind ? 3u : 2u;
         pixel_dep.pBufferMemoryBarriers = pixel_barriers.data();
         vkCmdPipelineBarrier2(cmd, &pixel_dep);
 
@@ -6611,6 +6656,8 @@ namespace lfs::vis {
                                          0,
                                          static_cast<std::uint32_t>(writes.size()),
                                          writes.data());
+        const auto layer_pixels = ((uniforms.image_width + 1u) / 2u) * ((uniforms.image_height + 1u) / 2u);
+        const auto main_offset = macro_chain && uniforms.aperture_pixels > 0.0f ? (LFS_APERTURE_WORDS + 1u) * layer_pixels : 0u;
         ComposePushConstants push{
             .width = static_cast<uint32_t>(output.size.x),
             .height = static_cast<uint32_t>(output.size.y),
@@ -6628,6 +6675,10 @@ namespace lfs::vis {
             .normal_intrinsics = {uniforms.fx, uniforms.fy, uniforms.cx, uniforms.cy},
             .normal_camera = {uniforms.camera_width, uniforms.camera_height, uniforms.render_origin_x, uniforms.render_origin_y},
             .normal_projection = {uniforms.camera_model, 0u, 0u, 0u},
+            .haze_strength = uniforms.haze_strength,
+            .haze_color = uniforms.haze_color,
+            .air_offset = behind ? LFS_APERTURE_AIR * layer_pixels : main_offset,
+            .response_offset = response ? response_offset : 0u,
         };
         vkCmdPushConstants(cmd, compose_->pipeline_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(push), &push);
         const std::uint32_t group_x = _CEIL_DIV(push.width, 16);
@@ -8716,9 +8767,7 @@ namespace lfs::vis {
                                               ? 0.0f
                                               : orthographicEyeSetback(request.frame_view, splat_data, request.scene,
                                                                        false));
-            uniforms.color_exposure = std::isfinite(request.color_exposure) ? std::clamp(request.color_exposure, 0.1f, 8.0f) : 1.0f;
-            uniforms.color_tonemapping = static_cast<std::uint32_t>(std::clamp(request.color_tonemapping, 0, 6));
-            uniforms.splat_render_profile = request.splat_render_profile == 1 ? 1u : 0u;
+            populateDisplayUniforms(uniforms, request);
             uniforms.step = static_cast<std::uint32_t>(modelTransformCount(request.scene.model_transforms));
             uniforms.sort_capacity = static_cast<std::uint32_t>(
                 resident_depth_wave_capacity_ > 0 ? resident_depth_wave_capacity_ : HIGS_DEPTH_WAVE_INSTANCES);
@@ -8876,7 +8925,10 @@ namespace lfs::vis {
         const lfs::rendering::ViewportRenderRequest& request,
         const bool force_input_upload,
         const OutputSlot output_slot,
-        const bool synchronize_input_upload) {
+        const bool synchronize_input_upload,
+        const std::span<const float> atmosphere_response) {
+        if (!atmosphere_response.empty() && atmosphere_response.size() != LFS_PPISP_PARAMETER_COUNT)
+            return std::unexpected("Invalid viewport camera response size");
         const auto size = request.frame_view.size;
         const bool requested = request.viewport_aperture_radius > 0.0f && output_slot == OutputSlot::Main;
         if (output_slot == OutputSlot::Main && failed_aperture_size_ && (!requested || *failed_aperture_size_ != size))
@@ -8884,7 +8936,7 @@ namespace lfs::vis {
         bool aperture_failed = false;
         if (!requested || !failed_aperture_size_) {
             auto result = renderFrame(context, splat_data, request, force_input_upload, output_slot,
-                                      synchronize_input_upload, aperture_failed);
+                                      synchronize_input_upload, aperture_failed, atmosphere_response);
             if (result)
                 return std::move(*result);
             if (!aperture_failed || context.rendererTerminalState() != RendererTerminalState::Running)
@@ -8897,7 +8949,7 @@ namespace lfs::vis {
         auto fallback = request;
         fallback.viewport_aperture_radius = 0.0f;
         auto result = renderFrame(context, splat_data, fallback, force_input_upload, output_slot,
-                                  synchronize_input_upload, aperture_failed);
+                                  synchronize_input_upload, aperture_failed, atmosphere_response);
         if (!result)
             return std::unexpected(legacyErrorString(result.error()));
         return std::move(*result);
@@ -8910,7 +8962,7 @@ namespace lfs::vis {
         const bool force_input_upload,
         const OutputSlot output_slot,
         const bool synchronize_input_upload,
-        bool& aperture_failed) {
+        bool& aperture_failed, const std::span<const float> atmosphere_response) {
         const auto failure = [](std::string message) {
             return lfs::make_error({
                 .code = lfs::ErrorCode::Unavailable,
@@ -9467,9 +9519,7 @@ namespace lfs::vis {
                                               ? 0.0f
                                               : orthographicEyeSetback(request.frame_view, splat_data, request.scene,
                                                                        force_input_upload));
-            uniforms.color_exposure = std::isfinite(request.color_exposure) ? std::clamp(request.color_exposure, 0.1f, 8.0f) : 1.0f;
-            uniforms.color_tonemapping = static_cast<std::uint32_t>(std::clamp(request.color_tonemapping, 0, 6));
-            uniforms.splat_render_profile = request.splat_render_profile == 1 ? 1u : 0u;
+            populateDisplayUniforms(uniforms, request);
             uniforms.step = static_cast<std::uint32_t>(modelTransformCount(request.scene.model_transforms));
             uniforms.lod_enabled = (lod_indices_present || gpu_lod_render_active) ? 1u : 0u;
             if (lod_logical_indices_present || gpu_lod_render_active) {
@@ -9548,12 +9598,6 @@ namespace lfs::vis {
         const bool peel = request.viewport_aperture_radius > 0.0f &&
                           !synchronize_input_upload && !depth_capture_mode_ && !depth_capture_expected_ && !request.normal_view &&
                           output_slot == OutputSlot::Main;
-        uniforms.haze_strength = request.viewport_haze.w;
-        uniforms.haze_color = glm::packUnorm4x8(request.viewport_haze);
-        // Two 8-bit controls plus 16 bits for the 25–300% size slider.
-        uniforms.haze_shape = (glm::packUnorm4x8(request.haze_shape) & 0xffffu) |
-                              (glm::packUnorm2x16(glm::vec2(request.haze_shape.z, 0.0f)) << 16u);
-        std::memcpy(uniforms.haze_profile, &request.haze_profile, sizeof(uniforms.haze_profile));
         if (peel)
             uniforms.aperture_pixels = uniforms.fy * request.viewport_aperture_radius;
         renderer_.setDepthCapture(depth_capture_mode_ || request.normal_view || peel);
@@ -9705,6 +9749,13 @@ namespace lfs::vis {
                 return tail.error();
             }
             custom_tail = std::move(*tail);
+        }
+        // Reuse the per-frame parameter upload. The optional camera response
+        // follows the custom effect table, whose offsets remain unchanged.
+        const auto response_offset = static_cast<std::uint32_t>(4u * vksplat_overlay::ParamCount + custom_tail.size());
+        if (!atmosphere_response.empty()) {
+            custom_tail.insert(custom_tail.end(), atmosphere_response.begin(), atmosphere_response.end());
+            custom_tail.resize((custom_tail.size() + 3u) & ~std::size_t{3});
         }
         auto overlay_bindings = [&] {
             LOG_TIMER("vksplat.render.uploadOverlayBindings");
@@ -10068,6 +10119,7 @@ namespace lfs::vis {
                 LOG_TIMER("vksplat.render.record.composePixelState");
                 // Record compose into the rasterizer's batch so the entire frame
                 // submits and waits exactly once instead of fence-blocking twice.
+                const auto* response = atmosphere_response.empty() ? nullptr : &overlay_bindings->overlay_params;
                 const auto* stochastic_color = resolveStochasticFrame(
                     uniforms, stochastic_frame, output_slot, request.frame_view.background_color);
                 compose_status = composePixelState(
@@ -10082,12 +10134,13 @@ namespace lfs::vis {
                     request.depth_view_min,
                     request.depth_view_max,
                     request.depth_visualization_mode, request.normal_view,
-                    stochastic_color);
+                    stochastic_color, higs_active, response, response_offset);
                 if (compose_status && peel) {
                     compose_status = composePixelState(context, renderer_.activeCommandBuffer(), uniforms,
                                                        request.frame_view.background_color, OutputSlot::ApertureBackground,
                                                        ring_slot, request.transparent_background, false, request.depth_view_min, request.depth_view_max,
-                                                       request.depth_visualization_mode, false, higs_active ? &buffers_.n_contributors.deviceBuffer : &buffers_.pixel_depth_weight.deviceBuffer);
+                                                       request.depth_visualization_mode, false, higs_active ? &buffers_.n_contributors.deviceBuffer : &buffers_.pixel_depth_weight.deviceBuffer,
+                                                       higs_active, response, response_offset);
                 }
             }
             // record/composePixelState timer scope ends here.

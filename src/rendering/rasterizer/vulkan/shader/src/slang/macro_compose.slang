@@ -87,7 +87,7 @@ bool depth_intersects_pixels(Splat_2D_AlphaBlend g, uint2 origin, uint2 maximum,
                                 inout float4 curr_pixel_state,
                                 inout float median_depth,
                                 inout bool thread_active, inout ApertureLayer behind, float aperture_pixels, float image_height,
-                                AtmosphereRay column) {
+                                AtmosphereRay column, inout float air_mass, inout float back_air) {
     const bool atmosphere = column.air.a > 0.0f;
     const uint lane = WaveGetLaneIndex();
     const uint width = WaveGetLaneCount();
@@ -147,8 +147,6 @@ bool depth_intersects_pixels(Splat_2D_AlphaBlend g, uint2 origin, uint2 maximum,
             }
             if (gauss_rgba.a < ALPHA_THRESHOLD)
                 continue;
-            if (atmosphere)
-                gauss_rgba = applyAtmosphere(gauss_rgba, splat_depth, column);
 
 #if LFS_RASTER_OVERLAYS
             // Overlay attributes remain keyed by source slot. Hoisted uniforms
@@ -206,12 +204,15 @@ bool depth_intersects_pixels(Splat_2D_AlphaBlend g, uint2 origin, uint2 maximum,
             gauss_rgba = apply_selection_overlay(gauss_rgba, sel_status, selection_colors);
 #endif
 
+            float air = atmosphere ? atmosphereWeight(splat_depth, column) : 0.0f;
+            gauss_rgba.rgb *= 1.0f - air;
             if (aperture_pixels > 0.0f)
-                blend_aperture_layer(behind, gauss_rgba, splat_depth, aperture_pixels, image_height, g.inv_cov_vs_opacity.xyz);
+                blend_aperture_layer(behind, gauss_rgba, splat_depth, aperture_pixels, image_height, g.inv_cov_vs_opacity.xyz, air, back_air);
             if (aperture_pixels > 0.0f && (atmosphere ? curr_pixel_state.a < 0.0001f : median_depth < FAR_DEPTH)) {
                 thread_active = behind.state.a >= 0.0001f;
                 continue;
             }
+            air_mass += curr_pixel_state.a * gauss_rgba.a * air;
             const float3 color = curr_pixel_state.rgb + gauss_rgba.rgb * curr_pixel_state.a;
             const float transmittance = curr_pixel_state.a * (1.0f - gauss_rgba.a);
             if (median_depth >= FAR_DEPTH &&
@@ -282,7 +283,10 @@ bool depth_intersects_pixels(Splat_2D_AlphaBlend g, uint2 origin, uint2 maximum,
     const uint layer_count = layer_size.x * layer_size.y;
     const uint layer_pixel = aperture_index(output_pixel, size);
     const bool peel = uniforms.aperture_pixels > 0.0f && aperture_lane(output_pixel);
-    const uint transmittance_offset = uniforms.aperture_pixels > 0.0f ? LFS_APERTURE_WORDS * layer_count : 0u;
+    const uint layer_stride = LFS_APERTURE_WORDS + (atmosphere ? 1u : 0u);
+    const uint transmittance_offset = uniforms.aperture_pixels > 0.0f ? layer_stride * layer_count : 0u;
+    const uint air_index = LFS_APERTURE_AIR * layer_count + layer_pixel;
+    float air_mass = 0.0f, back_air = 0.0f;
     ApertureLayer behind = empty_aperture_layer();
     if (!is_inside || (uniforms.depth_wave == 0u && uniforms.wave_base == 0u)) {
         curr_pixel_state = float4(0.0f, 0.0f, 0.0f, 1.0f);
@@ -291,7 +295,15 @@ bool depth_intersects_pixels(Splat_2D_AlphaBlend g, uint2 origin, uint2 maximum,
     } else {
         curr_pixel_state = final_pixel_state[pix_id];
         median_depth = final_pixel_depth[pix_id];
-        depth_transmittance = exact_depth ? exact_depth_transmittance[transmittance_offset + pix_id] : 1.0f;
+        // Replay already tracks exact transmittance in the main pixel state.
+        if (atmosphere) {
+            air_mass = atmosphereMass(asuint(exact_depth_transmittance[transmittance_offset + pix_id]));
+            if (peel)
+                back_air = atmosphereMass(asuint(exact_depth_transmittance[air_index]));
+            depth_transmittance = curr_pixel_state.a;
+        } else {
+            depth_transmittance = exact_depth ? exact_depth_transmittance[transmittance_offset + pix_id] : 1.0f;
+        }
         if (peel)
             behind = load_aperture_layer(exact_depth_transmittance, 0u, layer_count, layer_pixel);
     }
@@ -301,9 +313,9 @@ bool depth_intersects_pixels(Splat_2D_AlphaBlend g, uint2 origin, uint2 maximum,
     const uint wave_walk_begin = max(batch_begin, uniforms.wave_base);
     const uint wave_walk_end = min(batch_end, uniforms.wave_base + HIGS_RASTER_WAVE_BATCHES);
 
+    AtmosphereRay column = splatAtmosphere(uniforms, float2(output_pixel) +
+                                          float2(uniforms.render_origin_x, uniforms.render_origin_y));
     if ((exact_depth_enabled || atmosphere) && wave_walk_begin < wave_walk_end) {
-        AtmosphereRay column = splatAtmosphere(uniforms, float2(output_pixel) +
-                                              float2(uniforms.render_origin_x, uniforms.render_origin_y));
         const uint macro_begin = uint(max(macro_ranges[macro_tile_idx], 0));
         const uint macro_end = uint(max(macro_ranges[macro_tile_idx + 1u], int32_t(macro_begin)));
 
@@ -326,7 +338,7 @@ bool depth_intersects_pixels(Splat_2D_AlphaBlend g, uint2 origin, uint2 maximum,
 #endif
                          replay_state,
                          median_depth,
-                         replay_active, behind, peel ? uniforms.aperture_pixels : 0.0f, float(uniforms.image_height), column);
+                         replay_active, behind, peel ? uniforms.aperture_pixels : 0.0f, float(uniforms.image_height), column, air_mass, back_air);
         }
         if (atmosphere) {
             curr_pixel_state = replay_state;
@@ -371,7 +383,13 @@ bool depth_intersects_pixels(Splat_2D_AlphaBlend g, uint2 origin, uint2 maximum,
     if (is_inside) {
         if (peel)
             store_aperture_layer(exact_depth_transmittance, 0u, layer_count, layer_pixel, behind);
-        exact_depth_transmittance[transmittance_offset + pix_id] = exact_depth ? depth_transmittance : 0.0f;
+        if (atmosphere) {
+            exact_depth_transmittance[transmittance_offset + pix_id] = asfloat(packAtmosphere(air_mass, column.shade));
+            if (peel)
+                exact_depth_transmittance[air_index] = asfloat(packAtmosphere(back_air, column.shade));
+        } else {
+            exact_depth_transmittance[transmittance_offset + pix_id] = exact_depth ? depth_transmittance : 0.0f;
+        }
         final_pixel_state[pix_id] = curr_pixel_state;
         final_pixel_depth[pix_id] = median_depth;
     }

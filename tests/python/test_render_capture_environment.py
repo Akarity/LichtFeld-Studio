@@ -92,6 +92,70 @@ s.haze_enabled = True
             _editor(endpoint, "s.haze_start=1.5")
 
 
+def test_atmosphere_tint_survives_display_and_camera_response(tmp_path):
+    import numpy as np
+    from PIL import Image
+    from test_api_camera_project_runtime import _editor
+
+    # A dark, opaque patch on the left and clear rays on the right. Once
+    # extinguished, neither should reveal which surface the ray originally hit.
+    model = tmp_path / "response.ply"
+    scale = math.log(.14)
+    _write_splats(model, [
+        (.14*x, .14*y, 4, 0, 0, 0, -1.45, -1.45, -1.45, 7, scale, scale, -6, 1, 0, 0, 0)
+        for x in range(-23, -2) for y in range(-14, 15)
+    ])
+    _write_lens_ppisp(model.with_suffix(".ppisp"))
+    with isolated_app(tmp_path) as endpoint:
+        _tool(endpoint, "scene_load_ply", {"path": str(model)})
+        job = _tool(endpoint, "runtime_job_wait", {"job_id": "import.dataset", "timeout_ms": 60000})
+        assert job["success"], job
+        _editor(endpoint, """import lichtfeld as lf
+lf.set_camera((0,0,0), (0,0,-1))
+s = lf.get_render_settings()
+s.show_grid = False
+s.focal_length_mm = 35
+s.background_color = (.8,.85,.9)
+s.haze_color = (.8,.85,.9)
+s.haze_mode = "fog"
+s.haze_visibility = 1
+s.haze_start = 0
+s.haze_variation = 0
+s.ppisp_exposure = -2
+s.ppisp_gamma_multiplier = 1.6
+s.color_exposure = .25
+s.splat_render_profile = "studio"
+""")
+
+        def render(code):
+            path = tmp_path / "response.png"
+            _editor(endpoint, code + f"\nlf.export_viewport_image({str(path)!r}, "
+                    "width=600, height=400, include_provenance=False)")
+            with Image.open(path) as image:
+                return np.asarray(image.convert("RGB"), dtype=np.int16)
+
+        for backend in ("3dgs", "3dgut"):
+            for ppisp in (False, True):
+                _settings(endpoint, environment_mode=0, apply_appearance_correction=ppisp)
+                tone = "none" if ppisp else "linear"
+                clear = render(f"s.raster_backend={backend!r}; s.color_tonemapping={tone!r}; "
+                               "s.depth_of_field=False; s.haze_enabled=False")
+                weak = render("s.haze_enabled=True; s.haze_strength=.01")
+                assert abs(weak - clear).mean() < 1
+                assert clear[200, 470, 0] < 100
+                for dof in (False, True):
+                    fog = render(f"s.haze_strength=100; s.depth_of_field={dof}")
+                    assert abs(fog[200, [130, 470]] - [204, 217, 229]).max() <= 2
+
+        project = tmp_path / "fog.licht"
+        _tool(endpoint, "project_save_as", {"path": str(project)})
+        preview = tmp_path / "thumb.png"
+        _editor(endpoint, f"open({str(preview)!r}, 'wb').write(lf.io.read_preview({str(project)!r}))")
+        with Image.open(preview) as image:
+            pixels = np.asarray(image.convert("RGB"), dtype=np.int16)
+            assert abs(pixels[image.height // 2, 3 * image.width // 4] - [204, 217, 229]).max() <= 2
+
+
 def test_atmosphere_is_continuous_across_splat_sort_changes(tmp_path):
     import numpy as np
     from PIL import Image

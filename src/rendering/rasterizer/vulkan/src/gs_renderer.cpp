@@ -1691,7 +1691,8 @@ void VulkanGSRenderer::executeLegacyDepthWaves(
     auto& pixel_state = resize_scratch(buffers.pixel_state, 4u * alloc_pixels);
     auto& pixel_depth = resize_scratch(buffers.pixel_depth, alloc_pixels);
     const size_t layer_pixels = size_t((uniforms.image_width + 1u) / 2u) * ((uniforms.image_height + 1u) / 2u);
-    const size_t layer_words = uniforms.aperture_pixels > 0.0f ? LFS_APERTURE_WORDS * layer_pixels : 0u;
+    const size_t layer_stride = LFS_APERTURE_WORDS + (uniforms.haze_strength > 0.0f ? 1u : 0u);
+    const size_t layer_words = uniforms.aperture_pixels > 0.0f ? layer_stride * layer_pixels : 0u;
     const size_t auxiliary_words = std::max(alloc_pixels, (layer_words + 3u) & ~size_t{3});
     if (layer_words > alloc_pixels && auxiliary_words > deviceInfo.maxStorageBufferRange / sizeof(float))
         throw lfs::Exception(lfs::make_error({
@@ -3355,7 +3356,8 @@ void VulkanGSRenderer::executeMacroDepthWaves(
     auto& pixel_state = resize_scratch(buffers.pixel_state, 4u * alloc_pixels);
     auto& pixel_depth = resize_scratch(buffers.pixel_depth, alloc_pixels);
     const size_t layer_pixels = size_t((uniforms.image_width + 1u) / 2u) * ((uniforms.image_height + 1u) / 2u);
-    const size_t layer_words = uniforms.aperture_pixels > 0.0f ? LFS_APERTURE_WORDS * layer_pixels : 0u;
+    const size_t layer_stride = LFS_APERTURE_WORDS + (uniforms.haze_strength > 0.0f ? 1u : 0u);
+    const size_t layer_words = uniforms.aperture_pixels > 0.0f ? layer_stride * layer_pixels : 0u;
     if (layer_words != 0 && alloc_pixels + layer_words > deviceInfo.maxStorageBufferRange / sizeof(float))
         throw lfs::Exception(lfs::make_error({
             .code = lfs::ErrorCode::ResourceExhausted,

@@ -335,6 +335,7 @@ compile_shader(lfs_visualizer "${LFS_VIEWPORT_SHADER_SOURCE_DIR}/screen_quad.ver
 compile_shader(lfs_visualizer "${LFS_VIEWPORT_SHADER_SOURCE_DIR}/scene.frag" "${LFS_VIEWPORT_SHADER_BINARY_DIR}/scene.frag.spv.h" kSceneFragSpv)
 compile_shader(lfs_visualizer "${LFS_VIEWPORT_SHADER_SOURCE_DIR}/aperture_present.frag" "${LFS_VIEWPORT_SHADER_BINARY_DIR}/aperture_present.frag.spv.h" kAperturePresentFragSpv)
 compile_shader(lfs_visualizer "${LFS_VIEWPORT_SHADER_SOURCE_DIR}/aperture_preview.frag" "${LFS_VIEWPORT_SHADER_BINARY_DIR}/aperture_preview.frag.spv.h" kAperturePreviewFragSpv "${LFS_VIEWPORT_SHADER_SOURCE_DIR}/aperture_common.glsl"
+    "${LFS_VIEWPORT_SHADER_SOURCE_DIR}/camera_response.glsl"
     "${PROJECT_SOURCE_DIR}/src/training/include/lfs/kernels/ppisp_response.inc"
     "${CMAKE_SOURCE_DIR}/src/rendering/rasterizer/vulkan/shader/src/slang/aperture_layer.inc")
 compile_shader(lfs_visualizer "${LFS_VIEWPORT_SHADER_SOURCE_DIR}/aperture_prefilter.frag" "${LFS_VIEWPORT_SHADER_BINARY_DIR}/aperture_prefilter.frag.spv.h" kAperturePrefilterFragSpv "${LFS_VIEWPORT_SHADER_SOURCE_DIR}/aperture_common.glsl"
@@ -374,6 +375,8 @@ compile_shader(lfs_visualizer "${LFS_VIEWPORT_SHADER_SOURCE_DIR}/depth_blit.frag
 compile_shader(lfs_visualizer "${LFS_VIEWPORT_SHADER_SOURCE_DIR}/split_view.frag" "${LFS_VIEWPORT_SHADER_BINARY_DIR}/split_view.frag.spv.h" kSplitViewFragSpv
     "${CMAKE_SOURCE_DIR}/src/rendering/rasterizer/vulkan/shader/src/slang/gt_loss_heatmap.inc")
 compile_shader(lfs_visualizer "${LFS_VIEWPORT_SHADER_SOURCE_DIR}/vksplat_compose.comp" "${LFS_VIEWPORT_SHADER_BINARY_DIR}/vksplat_compose.comp.spv.h" kVkSplatComposeCompSpv
+    "${LFS_VIEWPORT_SHADER_SOURCE_DIR}/camera_response.glsl"
+    "${PROJECT_SOURCE_DIR}/src/training/include/lfs/kernels/ppisp_response.inc"
     "${CMAKE_SOURCE_DIR}/src/rendering/rasterizer/vulkan/shader/src/slang/aperture_layer.inc"
     "${CMAKE_SOURCE_DIR}/src/rendering/rasterizer/vulkan/shader/src/slang/display_color.inc")
 compile_shader(lfs_visualizer "${LFS_VIEWPORT_SHADER_SOURCE_DIR}/point_cloud.vert" "${LFS_VIEWPORT_SHADER_BINARY_DIR}/point_cloud.vert.spv.h" kPointCloudVertSpv "${LFS_EQUIRECT_PROJECTION_SHADER}")

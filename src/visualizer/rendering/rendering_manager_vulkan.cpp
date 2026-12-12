@@ -4868,9 +4868,8 @@ namespace lfs::vis {
                 request.viewport_haze = viewport_haze_;
                 request.haze_profile = haze_profile_;
                 request.haze_shape = haze_shape_;
-                // Keep coverage so the environment pass can shade empty rays and
-                // partially covered pixels with the same atmosphere as geometry.
-                request.transparent_background = true;
+                // Preserve the request's background contract. Solid clears
+                // take the same display response as the visible splats.
             }
             if (aperture_eligible && context.viewport_capture) {
                 // Match normal still exports. Gaussian dilation is specified
@@ -5113,6 +5112,7 @@ namespace lfs::vis {
                     if (!vksplat_viewport_renderer_) {
                         vksplat_viewport_renderer_ = std::make_unique<VksplatViewportRenderer>();
                     }
+                    const bool atmosphere_response = appearance_active && request.viewport_haze.w > 0.0f;
                     const auto publish_vksplat_result = [&](const VksplatViewportRenderer::RenderResult& render_result) -> VulkanFrameResult {
                         // Passive previews already advanced the refresh clock
                         // when requested. Resetting it again after a parked
@@ -5149,7 +5149,7 @@ namespace lfs::vis {
                                     // Do not mistake it for a failed DOF allocation on toggle.
                                     mesh_frame.aperture_depth_ready = request.viewport_aperture_radius > 0.0f &&
                                                                       render_result.full_exact_depth &&
-                                                                      (!appearance_active || aperture_ppisp_active);
+                                                                      (!appearance_active || atmosphere_response || aperture_ppisp_active);
                                     mesh_frame.aperture_ppisp_active = aperture_ppisp_active;
                                     mesh_frame.aperture_raw_splats = render_result.aperture_background ? render_result.image_view : VK_NULL_HANDLE;
                                     mesh_frame.aperture_background = render_result.aperture_background;
@@ -5218,7 +5218,7 @@ namespace lfs::vis {
                             };
                         };
 
-                        if (appearance_active) {
+                        if (appearance_active && !atmosphere_response) {
                             auto image = transparent_viewer_compositing
                                              ? vksplat_viewport_renderer_->readOutputImageRgba(
                                                    *context.vulkan_context,
@@ -5434,6 +5434,7 @@ namespace lfs::vis {
 
                     const DirtyMask non_overlay_dirty = frame_dirty & ~DirtyFlag::SELECTION;
                     const bool can_rerender_selection_overlay =
+                        !atmosphere_response &&
                         request.viewport_aperture_radius <= 0.0f &&
                         request.transparency_mode == lfs::rendering::GaussianTransparencyMode::AlphaBlend &&
                         // Object contour membership is classified during projection.
@@ -5478,13 +5479,45 @@ namespace lfs::vis {
                     std::expected<VksplatViewportRenderer::RenderResult, std::string> render_result =
                         std::unexpected("VkSplat render was not executed");
                     try {
+                        using Slot = VksplatViewportRenderer::OutputSlot;
+                        core::Tensor response;
+                        std::span<const float> parameters;
+                        bool upload = force_input_upload;
+                        if (atmosphere_response) {
+                            // Only the learned controller depends on image contents.
+                            // Give it the same clear view it would receive without
+                            // fog. Fixed camera parameters need just one pixel.
+                            const auto* tm = scene_manager->getTrainerManager();
+                            const auto* trainer = tm ? tm->getTrainer() : nullptr;
+                            const bool predict = frame_settings.ppisp_mode == RenderSettings::PPISPMode::AUTO &&
+                                                 (trainer && trainer->hasPPISP() ? trainer->hasPPISPController()
+                                                                                 : scene_manager->hasAppearanceController());
+                            std::shared_ptr<core::Tensor> input;
+                            if (predict) {
+                                auto clear = request;
+                                clear.viewport_haze.w = 0.0f;
+                                clear.viewport_aperture_radius = 0.0f;
+                                auto prepass = vksplat_viewport_renderer_->render(
+                                    *context.vulkan_context, *model, clear, upload, Slot::Main, synchronize_vksplat_input_upload);
+                                if (!prepass)
+                                    throw std::runtime_error(prepass.error());
+                                auto image = vksplat_viewport_renderer_->readOutputImage(*context.vulkan_context, Slot::Main);
+                                if (!image)
+                                    throw std::runtime_error(image.error());
+                                input = std::move(*image);
+                                upload = false;
+                            } else {
+                                input = std::make_shared<core::Tensor>(core::Tensor::zeros({3, 1, 1}, core::Device::CUDA));
+                            }
+                            auto device_response = core::Tensor::zeros({1, 1, LFS_PPISP_PARAMETER_COUNT}, core::Device::CUDA);
+                            (void)applyViewportAppearanceCorrection(std::move(input), scene_manager, frame_settings,
+                                                                    frame_ctx.current_camera_id, device_response.ptr<float>());
+                            response = device_response.cpu();
+                            parameters = {response.ptr<float>(), LFS_PPISP_PARAMETER_COUNT};
+                        }
                         render_result = vksplat_viewport_renderer_->render(
-                            *context.vulkan_context,
-                            *model,
-                            request,
-                            force_input_upload,
-                            VksplatViewportRenderer::OutputSlot::Main,
-                            synchronize_vksplat_input_upload);
+                            *context.vulkan_context, *model, request, upload, Slot::Main,
+                            synchronize_vksplat_input_upload, parameters);
                     } catch (const std::exception& e) {
                         render_result = std::unexpected(std::format("VkSplat render threw: {}", e.what()));
                         lfs::core::Tensor::trim_memory_pool();

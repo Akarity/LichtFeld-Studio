@@ -392,6 +392,9 @@ void main(
     const uint layer_pixel = aperture_index(pix_coord, uint2(W,H));
     ApertureLayer behind = empty_aperture_layer();
     int32_t local_n_contrib = 0;
+    float air_mass = 0.0f, back_air = 0.0f;
+    const bool atmosphere = uniforms.haze_strength > 0.0f && LFS_OUTLINE_ONLY == 0;
+    const uint air_index = LFS_APERTURE_AIR * layer_count + layer_pixel;
 #if LFS_STOCHASTIC_RASTER
     uint selected_id = 0xffffffffu;
     float nearest_metric = asfloat(0x7f800000u);
@@ -400,7 +403,13 @@ void main(
         curr_pixel_state = final_pixel_state[pix_id];
         if (peel)
             behind = load_aperture_layer(pixel_depth_weight, 0u, layer_count, layer_pixel);
-        local_n_contrib = n_contributors[pix_id];
+        if (atmosphere) {
+            air_mass = atmosphereMass(asuint(n_contributors[pix_id]));
+            if (peel)
+                back_air = atmosphereMass(asuint(pixel_depth_weight[air_index]));
+        } else {
+            local_n_contrib = n_contributors[pix_id];
+        }
 #if LFS_STOCHASTIC_RASTER
         selected_id = asuint(local_n_contrib);
         nearest_metric = pixel_depth_weight[pix_id];
@@ -700,8 +709,7 @@ void main(
                 float4 gauss_rgba = float4(splat_rgb*alpha, alpha);
 
             #endif
-                if (uniforms.haze_strength > 0.0f)
-                    gauss_rgba = applyAtmosphere(gauss_rgba, splat_depth, column);
+
 
             #if LFS_RASTER_OVERLAYS
                 const uint sel_status = selection_status(
@@ -766,13 +774,15 @@ void main(
                 }
 #else
 
+                float air = atmosphere ? atmosphereWeight(splat_depth, column) : 0.0f;
+                gauss_rgba.rgb *= 1.0f - air;
                 if (peel) {
 #if LFS_3DGUT_RASTERIZE
                     float3 lens_conic = inv_cov_vs_opacity[splat_id].xyz;
 #else
                     float3 lens_conic = g.inv_cov_vs_opacity.xyz;
 #endif
-                    blend_aperture_layer(behind, gauss_rgba, splat_depth, uniforms.aperture_pixels, float(H), lens_conic);
+                    blend_aperture_layer(behind, gauss_rgba, splat_depth, uniforms.aperture_pixels, float(H), lens_conic, air, back_air);
                 }
                 if (peel && !primary_active) {
                     if (behind.state.a >= 0.0001f) continue;
@@ -782,6 +792,7 @@ void main(
 #endif
                     break;
                 }
+                air_mass += curr_pixel_state.a * gauss_rgba.a * air;
                 float4 new_pixel_state = update_pixel_state(curr_pixel_state, gauss_rgba);
                 if (uniforms.expected_far > 0.0f && splat_depth <= uniforms.expected_far) {
                     float depth_weight = gauss_rgba.a * curr_pixel_state.a;
@@ -834,7 +845,10 @@ void main(
         // view-space Z separately for reprojection, picking, and mesh depth.
         pixel_depth_weight[pix_id] = nearest_metric;
 #else
-        n_contributors[pix_id] = local_n_contrib;
+        // The viewport has no backward pass consuming contributor counts.
+        n_contributors[pix_id] = atmosphere ? asint(packAtmosphere(air_mass, column.shade)) : local_n_contrib;
+        if (atmosphere && peel)
+            pixel_depth_weight[air_index] = asfloat(packAtmosphere(back_air, column.shade));
 #endif
         final_pixel_state[pix_id] = curr_pixel_state;
         if (peel)

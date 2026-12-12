@@ -9,6 +9,7 @@
 #define LFS_APERTURE_FRONT_INV       6u
 #define LFS_APERTURE_FRONT_PRECISION 7u
 #define LFS_APERTURE_WORDS           8u
+#define LFS_APERTURE_AIR             8u
 
 #ifndef LFS_APERTURE_LAYOUT_ONLY
 float aperture_radius_limit(float height) {
@@ -61,7 +62,7 @@ void store_aperture_layer(RWStructuredBuffer<float> data, uint offset, uint coun
     data[offset + LFS_APERTURE_FRONT_PRECISION * count + pixel] = layer.front_precision_sum;
 }
 
-void blend_aperture_layer(inout ApertureLayer layer, float4 rgba, float z, float aperture_pixels, float image_height, float3 conic) {
+void blend_aperture_layer(inout ApertureLayer layer, float4 rgba, float z, float aperture_pixels, float image_height, float3 conic, float air, inout float back_air) {
     if (z <= 0.0f || rgba.a <= 0.0f)
         return;
     float inv_z = 1.0f / z;
@@ -85,6 +86,7 @@ void blend_aperture_layer(inout ApertureLayer layer, float4 rgba, float z, float
     layer.front_transmittance *= residual;
     float back_weight = layer.state.a * (rgba.a - front_alpha) / residual;
     layer.state.rgb += rgba.rgb * (back_weight / rgba.a);
+    back_air += back_weight * air;
     layer.inverse_depth_sum += back_weight * inv_z;
     layer.state.a -= back_weight;
 }

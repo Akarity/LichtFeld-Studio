@@ -172,7 +172,8 @@ namespace lfs::vis {
             const lfs::rendering::ViewportRenderRequest& request,
             bool force_input_upload,
             OutputSlot output_slot = OutputSlot::Main,
-            bool synchronize_input_upload = false);
+            bool synchronize_input_upload = false,
+            std::span<const float> atmosphere_response = {});
         [[nodiscard]] LFS_VIS_API std::expected<RenderResult, std::string> rerenderSelectionOverlay(
             VulkanContext& context,
             const lfs::core::SplatData& splat_data,
@@ -378,7 +379,7 @@ namespace lfs::vis {
         [[nodiscard]] lfs::Result<RenderResult> renderFrame(
             VulkanContext& context, const lfs::core::SplatData& splat_data,
             const lfs::rendering::ViewportRenderRequest& request, bool force_input_upload,
-            OutputSlot output_slot, bool synchronize_input_upload, bool& aperture_failed);
+            OutputSlot output_slot, bool synchronize_input_upload, bool& aperture_failed, std::span<const float> atmosphere_response);
         std::optional<glm::ivec2> failed_aperture_size_;
         struct ComposePipeline;
         struct InputBindingResult {
@@ -448,7 +449,10 @@ namespace lfs::vis {
             float depth_max,
             lfs::rendering::DepthVisualizationMode depth_visualization_mode,
             bool normal_view = false,
-            const _VulkanBuffer* color_override = nullptr);
+            const _VulkanBuffer* color_override = nullptr,
+            bool macro_chain = false,
+            const _VulkanBuffer* response = nullptr,
+            std::uint32_t response_offset = 0);
 
         // The custom effect a stochastic frame projects with: the program set
         // and the effect's inputs. Default draws have none.

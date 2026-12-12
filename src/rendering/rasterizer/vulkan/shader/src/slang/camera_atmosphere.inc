@@ -84,7 +84,7 @@ AtmosphereRay atmosphereRay(float3 origin, float3 direction, float4 air, float4 
     return column;
 }
 
-float4 applyAtmosphere(float4 rgba, float distance, AtmosphereRay column) {
+float atmosphereWeight(float distance, AtmosphereRay column) {
     float path = max(distance - column.start, 0.0) * abs(column.invRange);
     float t = min(path, 1.0);
     float4 c = column.integral;
@@ -93,7 +93,11 @@ float4 applyAtmosphere(float4 rgba, float distance, AtmosphereRay column) {
     // Uniform air reaches 98% at one range. Preserve texture even after
     // extinction, without overshooting the chosen tint or cutting off at a
     // particular distance. Both extinction and airlight increase smoothly.
-    float weight = column.air.a * (1.0 - exp(-3.912023 * optical));
+    return column.air.a * (1.0 - exp(-3.912023 * optical));
+}
+
+float4 applyAtmosphere(float4 rgba, float distance, AtmosphereRay column) {
+    float weight = atmosphereWeight(distance, column);
     return float4(lerp(rgba.rgb, column.air.rgb * (rgba.a * (1.0 - column.shade)), weight), rgba.a);
 }
 
@@ -103,6 +107,15 @@ float4 applyAtmosphere(float4 rgba, float distance, AtmosphereRay column) {
 #undef frac
 #undef lerp
 #else
+// Viewport-only scratch: hold the covered air fraction separately from
+// surface radiance until the display and camera response have been applied.
+// Both scalars are in [0,1]. One word per pixel, including across depth waves.
+uint packAtmosphere(float mass, float shade) {
+    return uint(round(saturate(mass) * 65535.0f)) | (uint(round(saturate(shade) * 65535.0f)) << 16u);
+}
+
+float atmosphereMass(uint packed) { return float(packed & 65535u) / 65535.0f; }
+
 float3 atmosphereRGB(uint packed) {
     return float3(packed & 255u, (packed >> 8u) & 255u, (packed >> 16u) & 255u) / 255.0f;
 }

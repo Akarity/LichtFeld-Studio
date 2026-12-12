@@ -6902,7 +6902,9 @@ namespace lfs::vis::gui {
                 params.environment.haze_shape.w = 1.0f / std::max(1.0f, std::min(intrinsics.x, intrinsics.y));
                 params.environment.camera_position = params.mesh_camera_position;
                 params.environment.solid_color = params.background_color;
-                if (!params.environment.enabled) {
+                // VkSplat composites a solid background before its display
+                // response. Only a mesh-only view needs a separate solid sky.
+                if (!params.environment.enabled && params.external_scene_image_view == VK_NULL_HANDLE) {
                     params.environment.map_path.reset();
                     params.environment.enabled = true;
                 }

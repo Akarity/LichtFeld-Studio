@@ -4,8 +4,6 @@
 #version 450
 #extension GL_GOOGLE_include_directive : require
 #include "aperture_common.glsl"
-#define LFS_PPISP_GLSL
-#include "../../../../training/include/lfs/kernels/ppisp_response.inc"
 
 layout(set = 2, binding = 0) uniform sampler2D layers;
 layout(location = 0) out vec4 FragColor;
@@ -15,37 +13,7 @@ float ppisp_parameter(int index) {
     return texelFetch(ppispParameters, ivec2(index, 0), 0).r;
 }
 
-vec3 apply_camera_response(vec3 color, ivec2 pixel) {
-    float exposure = ppisp_parameter(LFS_PPISP_EXPOSURE);
-    vec2 uv = (vec2(pixel) + 0.5 - vec2(pc.size) * 0.5) / float(max(pc.size.x, pc.size.y));
-    if (exposure > 0.0)
-        color *= exposure;
-    for (int c = 0; c < 3; ++c) {
-        int i = LFS_PPISP_VIGNETTE + 5 * c;
-        color[c] *= ppisp_vignette(uv.x, uv.y, ppisp_parameter(i), ppisp_parameter(i + 1),
-                                  ppisp_parameter(i + 2), ppisp_parameter(i + 3), ppisp_parameter(i + 4));
-    }
-    if (exposure > 0.0) {
-        color = max(color, vec3(0.0));
-        float intensity = dot(color, vec3(1.0));
-        vec3 rgi = vec3(color.xy, intensity);
-        vec3 corrected;
-        for (int row = 0; row < 3; ++row) {
-            int i = LFS_PPISP_HOMOGRAPHY + 3 * row;
-            corrected[row] = dot(vec3(ppisp_parameter(i), ppisp_parameter(i + 1), ppisp_parameter(i + 2)), rgi);
-        }
-        corrected *= intensity / (max(corrected.z, 0.0) + 1e-5);
-        color = vec3(corrected.xy, corrected.z - corrected.x - corrected.y);
-    }
-    color = clamp(color, vec3(0.0), vec3(1.0));
-    for (int c = 0; c < 3; ++c) {
-        int i = LFS_PPISP_CRF + 4 * c;
-        float gamma = ppisp_parameter(i + 2);
-        if (gamma > 0.0)
-            color[c] = ppisp_response(color[c], ppisp_parameter(i), ppisp_parameter(i + 1), gamma, ppisp_parameter(i + 3));
-    }
-    return color;
-}
+#include "camera_response.glsl"
 
 vec4 sample_layer(vec2 pixel, int row, int scale, int x_origin) {
     vec2 block = clamp((pixel + 0.5) / float(scale) - 0.5,
@@ -207,7 +175,7 @@ void main() {
         vec4 exempt = exempt_near + exempt_far * fill_weight + exempt_sharp * sharp_scale;
         float coverage = 1.0 - clamp(exempt.a, 0.0, 1.0);
         vec3 splats = max(color - exempt.rgb, vec3(0.0)) / max(coverage, 1e-6);
-        color = exempt.rgb + apply_camera_response(splats, pixel) * coverage;
+        color = exempt.rgb + apply_camera_response(splats, pixel, pc.size) * coverage;
         FragColor = vec4(mix(color, scene_color(pixel), pinhole), pick_depth);
         return;
     }
@@ -237,7 +205,7 @@ void main() {
         color = mix(color, surface, local);
     }
     if (pc.apply_ppisp != 0)
-        color = apply_camera_response(color, pixel);
+        color = apply_camera_response(color, pixel, pc.size);
     if (pc.has_blended_mesh != 0 || pc.apply_ppisp != 0)
         color = mix(color, scene_color(pixel), pinhole);
     FragColor = vec4(color, pick_depth);
