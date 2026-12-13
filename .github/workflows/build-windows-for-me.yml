@@ -1,0 +1,134 @@
+# Builds a portable Windows package of LichtFeld Studio in a personal fork
+# and saves it as a downloadable artifact of the workflow run.
+# Steps follow the upstream .github/workflows/nightly.yml Windows job,
+# without the upstream-only repository check and the private R2 upload.
+#
+# Put this file in your fork at: .github/workflows/build-windows-for-me.yml
+# Then: Actions tab -> "Build Windows package (personal)" -> Run workflow.
+
+name: Build Windows package (personal)
+
+on:
+  workflow_dispatch:
+    inputs:
+      source_ref:
+        description: Tag or branch to build (e.g. v0.5.4.3 for the latest release, or master for the newest code)
+        required: true
+        default: v0.5.4.3
+        type: string
+
+jobs:
+  build-windows:
+    runs-on: windows-2022
+    timeout-minutes: 360
+    env:
+      VCPKG_ROOT: ${{ github.workspace }}\..\vcpkg
+      VCPKG_DOWNLOADS: ${{ github.workspace }}\..\vcpkg-downloads
+      VCPKG_BUILD_TYPE: release
+      CUDA_PATH: "C:\\Program Files\\NVIDIA GPU Computing Toolkit\\CUDA\\v12.8"
+      BUILD_DIR: b
+
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.source_ref }}
+          fetch-depth: 0
+          submodules: recursive
+
+      - name: Install CUDA 12.8 (toolkit only, no driver)
+        run: |
+          cd ..
+          Invoke-WebRequest https://developer.download.nvidia.com/compute/cuda/12.8.0/local_installers/cuda_12.8.0_571.96_windows.exe -OutFile cuda.exe
+          Start-Process -FilePath .\cuda.exe -ArgumentList "-y -s -accepteula -toolkit -override -noDisplayDriver" -Wait
+          Remove-Item cuda.exe
+
+      - name: Set CUDA environment
+        run: |
+          echo "CUDA_PATH=C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.8" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          echo "CUDA_PATH_V12_8=C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.8" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          echo "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.8\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          echo "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.8\libnvvp" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+
+      - name: Normalize vcpkg path
+        run: |
+          "VCPKG_ROOT=$([System.IO.Path]::GetFullPath($env:VCPKG_ROOT))" >> $env:GITHUB_ENV
+          "VCPKG_DOWNLOADS=$([System.IO.Path]::GetFullPath($env:VCPKG_DOWNLOADS))" >> $env:GITHUB_ENV
+
+      - name: Setup vcpkg
+        run: |
+          cd ..
+          $PSNativeCommandUseErrorActionPreference = $false
+          foreach ($attempt in 1..3) {
+            if (-not (Test-Path vcpkg\.git)) { git clone https://github.com/microsoft/vcpkg.git }
+            if (Test-Path vcpkg\.git) {
+              .\vcpkg\bootstrap-vcpkg.bat -disableMetrics
+              if ($LASTEXITCODE -eq 0) { exit 0 }
+            }
+            if ($attempt -eq 3) { exit 1 }
+            Start-Sleep -Seconds ($attempt * 30)
+          }
+
+      # Saves the compiled libraries between runs, so later builds are much faster.
+      - name: Cache vcpkg_installed
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.BUILD_DIR }}/vcpkg_installed
+          key: personal-vcpkg-installed-${{ runner.os }}-${{ hashFiles('vcpkg.json', 'vcpkg-configuration.json', '.github/overlays/**') }}
+          restore-keys: personal-vcpkg-installed-${{ runner.os }}-
+
+      - name: Seed vcpkg downloads
+        run: |
+          New-Item -ItemType Directory -Force $env:VCPKG_DOWNLOADS | Out-Null
+          if (Test-Path .github/vcpkg-downloads) {
+            Copy-Item .github/vcpkg-downloads/*.patch $env:VCPKG_DOWNLOADS -Force -ErrorAction SilentlyContinue
+          }
+
+      - name: Configure
+        shell: pwsh
+        run: |
+          $buildDir = $env:BUILD_DIR
+          $cmakeArgs = "-B $buildDir -S . -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_PORTABLE=ON -DBUILD_PYTHON_STUBS=OFF"
+          for ($attempt = 1; $attempt -le 3; $attempt++) {
+            Write-Host "Configure attempt $attempt/3"
+            cmd /c "call `"C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvars64.bat`" && cmake $cmakeArgs"
+            if ($LASTEXITCODE -eq 0) { exit 0 }
+            if ($attempt -eq 3) { exit $LASTEXITCODE }
+            Write-Warning "Configure failed; retrying (network hiccups are common)."
+            Start-Sleep -Seconds (15 * $attempt)
+          }
+
+      - name: Build
+        shell: cmd
+        run: |
+          call "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvars64.bat"
+          cmake --build %BUILD_DIR% -j %NUMBER_OF_PROCESSORS%
+
+      - name: Package
+        shell: pwsh
+        run: |
+          cmake --install $env:BUILD_DIR --prefix dist
+          Compress-Archive -Path dist\* -DestinationPath LichtFeld-Studio-windows.zip
+          Get-Item LichtFeld-Studio-windows.zip | Select-Object Name, Length
+
+      - name: Upload package
+        uses: actions/upload-artifact@v4
+        with:
+          name: LichtFeld-Studio-windows-${{ inputs.source_ref }}
+          path: LichtFeld-Studio-windows.zip
+          compression-level: 0
+          retention-days: 3
+
+      - name: Upload failure logs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-failure-logs
+          if-no-files-found: ignore
+          retention-days: 7
+          path: |
+            ${{ env.BUILD_DIR }}/CMakeCache.txt
+            ${{ env.BUILD_DIR }}/CMakeFiles/CMakeConfigureLog.yaml
+            ${{ env.BUILD_DIR }}/vcpkg-manifest-install.log
+            ${{ env.BUILD_DIR }}/vcpkg_installed/vcpkg/issue_body.md
+            ${{ env.BUILD_DIR }}/vcpkg_installed/vcpkg/blds/**/*.log
